@@ -13,6 +13,11 @@
 #include <sys/utsname.h>
 #include <sys/reboot.h>
 #include <sys/mount.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <linux/android/binder.h>
 
 static int fails;
 #define CHECK(name, cond) do { int _ok = (cond); printf("[guest] %-34s %s\n", name, _ok ? "PASS" : "FAIL"); if (!_ok) fails++; } while (0)
@@ -54,6 +59,17 @@ int main(int argc, char **argv) {
     struct sigaction sa = { .sa_sigaction = on_usr1, .sa_flags = SA_SIGINFO };
     sigaction(SIGUSR1, &sa, NULL); raise(SIGUSR1);
     CHECK("signal delivery + sigreturn", got_sig == SIGUSR1);
+
+    mkdir("/dev", 0755); mkdir("/dev/binderfs", 0755);
+    if (mount("binder", "/dev/binderfs", "binder", 0, NULL) == 0) {
+        int bfd = open("/dev/binderfs/binder", O_RDWR | O_CLOEXEC);
+        struct binder_version bv = { 0 };
+        int ok = bfd >= 0 && ioctl(bfd, BINDER_VERSION, &bv) == 0;
+        printf("[guest] binder protocol version %d\n", bv.protocol_version);
+        CHECK("binder (binderfs + ioctl)", ok && bv.protocol_version == BINDER_CURRENT_PROTOCOL_VERSION);
+    } else {
+        printf("[guest] binderfs not available (errno %d)\n", errno);
+    }
 
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
     const int N = 20000; for (int i = 0; i < N; i++) getppid();

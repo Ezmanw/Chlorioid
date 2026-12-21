@@ -13,7 +13,8 @@ if [ ! -d "$WORK/linux-$VER" ]; then
 	for p in patches/*.patch; do patch -d "$WORK/linux-$VER" -p1 < "$p"; done
 fi
 K="make -C $WORK/linux-$VER O=$WORK/build ARCH=um SUBARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
-$K arm64_defconfig
+# PRODUCT=android builds the Android guest kernel (binder, SELinux, virtio-gpu...)
+$K arm64_${PRODUCT:+${PRODUCT}_}defconfig
 $K -j"$(nproc)" linux
 cp "$WORK/build/linux" out/linux
 cp "$WORK/build/arch/um/kernel/skas/stub_exe" out/stub_exe
