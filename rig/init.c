@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -50,6 +51,18 @@ int main(void) {
     argv[n] = NULL;
     printf("[rig] starting UML:"); for (int i = 0; i < n; i++) printf(" %s", argv[i]); printf("\n"); fflush(stdout);
     int android = strstr(cmd, "android=") != NULL; int trap = strstr(cmd, "android=trap") != NULL;
+    int gpu = strstr(cmd, "gpu=1") != NULL;
+    pid_t gpid = -1;
+    if (gpu) {
+        gpid = fork();
+        if (gpid == 0) {
+            setgid(10000); setuid(10000);
+            setenv("SODIOID_GPU_TRACE", "1", 1); execl("/sodioid-gpu", "sodioid-gpu", "/tmp/gpu.sock", "720", "1280", "/tmp", NULL);
+            _exit(127);
+        }
+        for (int i = 0; i < 50 && access("/tmp/gpu.sock", F_OK); i++) usleep(20000);
+        printf("[rig] gpu backend started\n"); fflush(stdout);
+    }
     int usepipe = strstr(cmd, "pipe=1") != NULL;
     int inp[2], outp[2];
     if (usepipe) { pipe(inp); pipe(outp); }
@@ -80,12 +93,28 @@ int main(void) {
         execve("/linux", argv, envp);
         perror("exec /linux"); _exit(127);
     }
+    if (strstr(cmd, "where=1")) { usleep(150000); kill(p, SIGPWR); }
     if (usepipe) {
         close(inp[0]); close(outp[1]);
         char b[4096]; ssize_t n;
         while ((n = read(outp[0], b, sizeof b)) > 0) write(1, b, n);
     }
     int st; waitpid(p, &st, 0);
+    if (gpu) {
+        usleep(300000);
+        FILE *f = fopen("/tmp/frame.ppm", "rb");
+        if (!f) printf("[rig] no frame received\n");
+        else {
+            unsigned w, h, m; fscanf(f, "P6 %u %u %u", &w, &h, &m); fgetc(f);
+            unsigned char *img = malloc((size_t)w * h * 3); fread(img, 1, (size_t)w * h * 3, f); fclose(f);
+            const char *names[] = {"top-left", "top-right", "bottom-left", "bottom-right"};
+            unsigned pts[4][2] = {{w/4, h/4}, {3*w/4, h/4}, {w/4, 3*h/4}, {3*w/4, 3*h/4}};
+            printf("[rig] frame %ux%u received\n", w, h);
+            for (int i = 0; i < 4; i++) { unsigned char *q = img + ((size_t)pts[i][1] * w + pts[i][0]) * 3;
+                printf("[rig]   %-12s rgb(%u,%u,%u)\n", names[i], q[0], q[1], q[2]); }
+        }
+        if (gpid > 0) kill(gpid, SIGTERM);
+    }
     printf("[rig] UML exited: %s %d\n", WIFEXITED(st) ? "status" : "signal", WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st));
     fflush(stdout); sync();
     reboot(RB_POWER_OFF);

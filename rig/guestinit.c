@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <linux/android/binder.h>
+#include <linux/fb.h>
 
 static int fails;
 #define CHECK(name, cond) do { int _ok = (cond); printf("[guest] %-34s %s\n", name, _ok ? "PASS" : "FAIL"); if (!_ok) fails++; } while (0)
@@ -60,7 +61,30 @@ int main(int argc, char **argv) {
     sigaction(SIGUSR1, &sa, NULL); raise(SIGUSR1);
     CHECK("signal delivery + sigreturn", got_sig == SIGUSR1);
 
-    mkdir("/dev", 0755); mkdir("/dev/binderfs", 0755);
+    mkdir("/dev", 0755);
+    mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+    mkdir("/dev/binderfs", 0755);
+    int fb = open("/dev/fb0", O_RDWR);
+    if (fb >= 0) {
+        struct fb_var_screeninfo vi; struct fb_fix_screeninfo fi;
+        ioctl(fb, FBIOGET_VSCREENINFO, &vi); vi.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE; if (ioctl(fb, FBIOPUT_VSCREENINFO, &vi)) printf("[guest] FBIOPUT_VSCREENINFO errno %d\n", errno); ioctl(fb, FBIOGET_FSCREENINFO, &fi);
+        unsigned char *px = mmap(NULL, fi.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb, 0);
+        printf("[guest] framebuffer %ux%u %ubpp line %u\n", vi.xres, vi.yres, vi.bits_per_pixel, fi.line_length);
+        if (px != MAP_FAILED && vi.bits_per_pixel == 32) {
+            for (unsigned y = 0; y < vi.yres; y++)
+                for (unsigned x = 0; x < vi.xres; x++) {
+                    unsigned int *p = (unsigned int *)(px + y * fi.line_length) + x;
+                    int right = x >= vi.xres / 2, bottom = y >= vi.yres / 2;
+                    /* XRGB8888 */
+                    *p = !bottom ? (right ? 0x0000ff00 : 0x00ff0000) : (right ? 0x00ffffff : 0x000000ff);
+                }
+            msync(px, fi.smem_len, MS_SYNC);
+            usleep(500000);
+            CHECK("draw to virtio-gpu framebuffer", 1);
+        }
+    } else {
+        printf("[guest] no /dev/fb0 (errno %d)\n", errno);
+    }
     if (mount("binder", "/dev/binderfs", "binder", 0, NULL) == 0) {
         int bfd = open("/dev/binderfs/binder", O_RDWR | O_CLOEXEC);
         struct binder_version bv = { 0 };

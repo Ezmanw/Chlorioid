@@ -2277,10 +2277,10 @@ index 721b652ff..aa4e1bfdc 100644
  LINK-$(CONFIG_LD_SCRIPT_DYN) += -no-pie
 diff --git a/arch/um/configs/arm64_android_defconfig b/arch/um/configs/arm64_android_defconfig
 new file mode 100644
-index 000000000..4b95a2aa5
+index 000000000..54f2eb5dd
 --- /dev/null
 +++ b/arch/um/configs/arm64_android_defconfig
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,230 @@
 +CONFIG_STATIC_LINK=y
 +CONFIG_MAGIC_SYSRQ=y
 +CONFIG_SYSVIPC=y
@@ -2507,6 +2507,10 @@ index 000000000..4b95a2aa5
 +CONFIG_DRM=y
 +CONFIG_DRM_VIRTIO_GPU=y
 +CONFIG_VIRTIO_DMA_SHARED_BUFFER=y
++# guest framebuffer on virtio-gpu (used by the engine's display test)
++CONFIG_DRM_FBDEV_EMULATION=y
++CONFIG_FB=y
++CONFIG_FB_DEVICE=y
 diff --git a/arch/um/configs/arm64_defconfig b/arch/um/configs/arm64_defconfig
 new file mode 100644
 index 000000000..58ee7483d
