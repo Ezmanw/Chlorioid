@@ -59,6 +59,19 @@ int main(int argc, char **argv) {
     waitpid(p, &st, 0);
     CHECK("32-bit ELF runs its 64-bit twin", WIFEXITED(st) && WEXITSTATUS(st) == 42);
 
+    /* Android init writes these and reboots if they are missing */
+    {
+        int ok = 0; char b[8] = {0};
+        mkdir("/proc", 0555); mount("proc", "/proc", "proc", 0, NULL);
+        int f = open("/proc/sys/vm/mmap_rnd_compat_bits", O_RDWR);
+        if (f >= 0 && write(f, "16", 2) == 2 && pread(f, b, 7, 0) > 0 && atoi(b) == 16) ok = 1;
+        if (f >= 0) close(f);
+        f = open("/proc/sys/vm/mmap_rnd_bits", O_RDWR);
+        if (!(f >= 0 && write(f, "24", 2) == 2)) ok = 0;
+        if (f >= 0) close(f);
+        CHECK("mmap_rnd_bits/compat_bits tunables", ok);
+    }
+
     pthread_t t; void *r;
     pthread_create(&t, NULL, thr, (void *)1); pthread_join(t, &r);
     CHECK("threads + TLS (tpidr_el0)", (long)r == 100 && tls_val == 7);
