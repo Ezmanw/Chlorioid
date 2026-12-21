@@ -43,6 +43,9 @@ for m in "$W"/mesa-*; do
   # which would also make Zink choose a CPU Vulkan device).
   sed -i 's/if (!driver_loaded \&\& disp->Options.ForceSoftware) {/if (!driver_loaded \&\& (disp->Options.ForceSoftware || disp->Options.Zink)) {/' \
     "$m/src/egl/drivers/dri2/platform_surfaceless.c"
+  # Android's Vulkan loader is libvulkan.so (no .1)
+  sed -i 's/^#elif DETECT_OS_ANDROID$/#elif DETECT_OS_ANDROID || defined(__ANDROID__)/' \
+    "$m/src/gallium/drivers/zink/zink_screen.c"
 done
 DRM=$(ls -d "$W"/libdrm-* | head -1)
 MESA=$(ls -d "$W"/mesa-* | head -1)
