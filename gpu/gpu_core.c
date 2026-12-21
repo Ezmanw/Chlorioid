@@ -423,6 +423,12 @@ static uint32_t cmd_flush(struct virtio_gpu_resource_flush *c)
 			G.sink->present(G.sink->ctx, buf, w, h, w * 4, fmt);
 		if (G.frames == 1 || G.frames % 300 == 0) {
 			uint32_t px = rc == 0 ? *(uint32_t *)(buf + ((size_t)(h / 2) * w + w / 2) * 4) : 0;
+			size_t nz = 0, i;
+
+			for (i = 0; rc == 0 && i < (size_t)w * h; i += 997)
+				nz += ((uint32_t *)buf)[i] != 0;
+			logf_("frame %lu: %zu of %zu sampled pixels non-zero", (unsigned long)G.frames, nz,
+			      (size_t)w * h / 997);
 
 			logf_("frame %lu: resource %u %ux%u fmt %u readback %d centre pixel %08x",
 			      (unsigned long)G.frames, r->id, w, h, fmt, rc, px);
@@ -866,8 +872,10 @@ static void virgl_log(enum virgl_log_level_flags level, const char *message, voi
 
 static bool virgl_start(void)
 {
-	int flags = VIRGL_RENDERER_USE_EXTERNAL_BLOB |
-		    VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER;
+	/* As Kernarium: no USE_EXTERNAL_BLOB.  It makes vrend allocate shareable
+	 * buffers and textures through GBM, which an Android app does not have,
+	 * so they got no storage (black scanouts, failed buffer maps). */
+	int flags = VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER;
 	int r;
 
 	virgl_set_log_callback(virgl_log, NULL, NULL);
