@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gpu_core.h"
-#include "virtio_gpu.h"
+#include "standard-headers/linux/virtio_gpu.h"
 
 static const char *outdir;
 static unsigned long frames;

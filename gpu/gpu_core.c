@@ -23,7 +23,7 @@
 #include <unistd.h>
 
 #include "libvhost-user.h"
-#include "virtio_gpu.h"
+#include "standard-headers/linux/virtio_gpu.h"
 #include "gpu_core.h"
 
 #define GPU_MAX_WATCHES 32
