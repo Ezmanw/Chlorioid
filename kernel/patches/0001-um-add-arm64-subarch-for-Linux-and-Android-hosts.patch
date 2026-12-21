@@ -1,0 +1,2756 @@
+diff --git a/arch/arm64/Makefile.um b/arch/arm64/Makefile.um
+new file mode 100644
+index 000000000..f4758983c
+--- /dev/null
++++ b/arch/arm64/Makefile.um
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: GPL-2.0
++#
++# arm64 UML on a Linux host (Android or desktop).  The kernel is linked low;
++# guest processes live in separate host processes, so its address does not
++# constrain the guest layout.
++
++START := 0x60000000
++
++# UML kernel code must not touch FP/SIMD (guest FP state lives in pt_regs).
++KBUILD_CFLAGS := $(filter-out -mcmodel=large,$(KBUILD_CFLAGS))
++KBUILD_CFLAGS += -fno-builtin -mgeneral-regs-only
++KBUILD_AFLAGS += -mgeneral-regs-only
++CHECKFLAGS += -D__aarch64__
++
++KBUILD_LDFLAGS += -m aarch64elf
++ELF_ARCH := aarch64
++ELF_FORMAT := elf64-littleaarch64
+diff --git a/arch/arm64/um/Kconfig b/arch/arm64/um/Kconfig
+new file mode 100644
+index 000000000..3e21da695
+--- /dev/null
++++ b/arch/arm64/um/Kconfig
+@@ -0,0 +1,38 @@
++# SPDX-License-Identifier: GPL-2.0
++
++config UML_ARM64
++	def_bool y
++	select CLONE_BACKWARDS
++	select ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT
++	select ARCH_HAS_SET_DIRECT_MAP
++	select ARCH_HAS_SET_MEMORY
++	select GENERIC_CSUM
++	select GENERIC_GETTIMEOFDAY
++	select GENERIC_HWEIGHT
++	select GENERIC_TIME_VSYSCALL
++	select HAVE_GENERIC_VDSO
++	select HAVE_ARCH_MMAP_RND_BITS
++	select HAVE_EFFICIENT_UNALIGNED_ACCESS
++	select HAVE_PERF_EVENTS
++	select MODULES_USE_ELF_RELA
++	select ARCH_USE_QUEUED_RWLOCKS
++
++config ARCH_MMAP_RND_BITS_MIN
++	int
++	default 18
++
++config ARCH_MMAP_RND_BITS_MAX
++	int
++	default 29
++
++config ARM64
++	def_bool y
++
++config 64BIT
++	def_bool y
++
++config GENERIC_HWEIGHT
++	def_bool y
++
++config GENERIC_CSUM
++	def_bool y
+diff --git a/arch/arm64/um/Makefile b/arch/arm64/um/Makefile
+new file mode 100644
+index 000000000..0b209bf4f
+--- /dev/null
++++ b/arch/arm64/um/Makefile
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: GPL-2.0
++
++obj-y := bugs.o delay.o fault.o hwcap.o mem.o ptrace.o setjmp.o signal.o \
++	stub_segv.o subarch.o syscall_table.o syscalls.o sysrq.o tls.o os-Linux/
++
++USER_OBJS :=
++
++$(obj)/user-offsets.s: c_flags = -Wp,-MD,$(depfile) $(USER_CFLAGS)
++targets += user-offsets.s
++
++include/generated/user_constants.h: $(obj)/user-offsets.s FORCE
++	$(call filechk,offsets,__USER_CONSTANT_H__)
++
++UNPROFILE_OBJS := stub_segv.o
++CFLAGS_stub_segv.o := $(CFLAGS_NO_HARDENING)
++
++include $(srctree)/arch/um/scripts/Makefile.rules
+diff --git a/arch/arm64/um/asm/barrier.h b/arch/arm64/um/asm/barrier.h
+new file mode 100644
+index 000000000..e8b2e0598
+--- /dev/null
++++ b/arch/arm64/um/asm/barrier.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_BARRIER_H
++#define _ASM_UM_ARM64_BARRIER_H
++
++#define mb() asm volatile("dmb ish" : : : "memory")
++#define rmb() asm volatile("dmb ishld" : : : "memory")
++#define wmb() asm volatile("dmb ishst" : : : "memory")
++
++#define dma_mb() asm volatile("dmb osh" : : : "memory")
++#define dma_rmb() asm volatile("dmb oshld" : : : "memory")
++#define dma_wmb() asm volatile("dmb oshst" : : : "memory")
++
++#include <asm-generic/barrier.h>
++
++#endif
+diff --git a/arch/arm64/um/asm/checksum.h b/arch/arm64/um/asm/checksum.h
+new file mode 100644
+index 000000000..c5cc0bef8
+--- /dev/null
++++ b/arch/arm64/um/asm/checksum.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_CHECKSUM_H
++#define _ASM_UM_ARM64_CHECKSUM_H
++
++/* Use the portable checksum implementation; UML cannot execute NEON code. */
++#include <asm-generic/checksum.h>
++
++#endif
+diff --git a/arch/arm64/um/asm/cpufeature.h b/arch/arm64/um/asm/cpufeature.h
+new file mode 100644
+index 000000000..351e0de16
+--- /dev/null
++++ b/arch/arm64/um/asm/cpufeature.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_CPUFEATURE_H
++#define _ASM_UM_ARM64_CPUFEATURE_H
++
++/* Host feature probing is performed by the Darwin backend, not alternatives. */
++#define cpu_feature_enabled(feature) 0
++
++#endif
+diff --git a/arch/arm64/um/asm/cpufeatures.h b/arch/arm64/um/asm/cpufeatures.h
+new file mode 100644
+index 000000000..c224dfb5c
+--- /dev/null
++++ b/arch/arm64/um/asm/cpufeatures.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_CPUFEATURES_H
++#define _ASM_UM_ARM64_CPUFEATURES_H
++
++/* UML exposes no native-kernel capability bitmap to generic kernel code. */
++#define NCAPINTS 1
++#define NBUGINTS 1
++
++#endif
+diff --git a/arch/arm64/um/asm/elf.h b/arch/arm64/um/asm/elf.h
+new file mode 100644
+index 000000000..c803883e6
+--- /dev/null
++++ b/arch/arm64/um/asm/elf.h
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_ELF_H
++#define _ASM_UM_ARM64_ELF_H
++
++#include <asm/user.h>
++#include <asm/ptrace.h>
++#include <uapi/asm/hwcap.h>
++#include <uapi/linux/elf.h>
++
++#define CORE_DUMP_USE_REGSET
++
++#define R_AARCH64_NONE 0
++#define R_AARCH64_ABS64 257
++#define R_AARCH64_ABS32 258
++#define R_AARCH64_PREL64 260
++#define R_AARCH64_PREL32 261
++#define R_AARCH64_ADR_PREL_PG_HI21 275
++#define R_AARCH64_ADD_ABS_LO12_NC 277
++#define R_AARCH64_JUMP26 282
++#define R_AARCH64_CALL26 283
++#define R_AARCH64_RELATIVE 1027
++
++#define ELF_CLASS ELFCLASS64
++#define ELF_DATA ELFDATA2LSB
++#define ELF_ARCH EM_AARCH64
++#define ELF_PLATFORM "aarch64"
++/*
++ */
++/* Guest code runs natively, so it sees exactly the host CPU's features. */
++extern unsigned long uml_arm64_hwcap, uml_arm64_hwcap2;
++#define ELF_HWCAP uml_arm64_hwcap
++#define ELF_HWCAP2 uml_arm64_hwcap2
++#define ELF_EXEC_PAGESIZE PAGE_SIZE
++#define ELF_ET_DYN_BASE (TASK_SIZE * 2 / 3)
++#define STACK_RND_MASK (0x3ffff >> (PAGE_SHIFT - 12))
++
++#define elf_check_arch(header) ((header)->e_machine == EM_AARCH64)
++
++#define ELF_PLAT_INIT(regs, load_address) do { \
++	PT_REGS_X((regs), 0) = 0; \
++} while (0)
++
++#define SET_PERSONALITY(executable) do { \
++	current->personality &= ~READ_IMPLIES_EXEC; \
++} while (0)
++
++typedef unsigned long elf_greg_t;
++#define ELF_NGREG 34
++typedef elf_greg_t elf_gregset_t[ELF_NGREG];
++
++struct uml_arm64_fpsimd_state {
++	unsigned __int128 vregs[32];
++	unsigned int fpsr;
++	unsigned int fpcr;
++};
++typedef struct uml_arm64_fpsimd_state elf_fpregset_t;
++
++#define ELF_CORE_COPY_REGS(destination, source) do { \
++	int register_index; \
++	for (register_index = 0; register_index < 31; register_index++) \
++		(destination)[register_index] = PT_REGS_X((source), register_index); \
++	(destination)[31] = PT_REGS_SP(source); \
++	(destination)[32] = PT_REGS_IP(source); \
++	(destination)[33] = PT_REGS_PSTATE(source); \
++} while (0);
++
++#define FIXADDR_USER_START 0
++#define FIXADDR_USER_END 0
++
++/* Maps the page that holds the sigreturn trampoline (signal.c). */
++#define ARCH_HAS_SETUP_ADDITIONAL_PAGES 1
++struct linux_binprm;
++extern int arch_setup_additional_pages(struct linux_binprm *bprm,
++				       int uses_interp);
++
++#endif
+diff --git a/arch/arm64/um/asm/lse.h b/arch/arm64/um/asm/lse.h
+new file mode 100644
+index 000000000..54301cc0d
+--- /dev/null
++++ b/arch/arm64/um/asm/lse.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __ASM_UM_ARM64_LSE_H
++#define __ASM_UM_ARM64_LSE_H
++
++#include <asm/atomic_ll_sc.h>
++
++/*
++ * UML has no alternatives patching, so pick the atomics at build time.
++ * Every supported host (Snapdragon 8 Elite, Armv8.1+) has LSE; single
++ * instruction atomics also avoid LL/SC livelock when host signals land
++ * between the exclusive load and store.
++ */
++#define __LSE_PREAMBLE	".arch_extension lse\n"
++#include <linux/compiler_types.h>
++#include <asm/atomic_lse.h>
++#ifndef __nops
++#define __nops(n) ".rept " #n "\nnop\n.endr\n"
++#endif
++#define __lse_ll_sc_body(op, ...) __lse_##op(__VA_ARGS__)
++#define ARM64_LSE_ATOMIC_INSN(llsc, lse) __LSE_PREAMBLE lse
++
++#endif
+diff --git a/arch/arm64/um/asm/memory.h b/arch/arm64/um/asm/memory.h
+new file mode 100644
+index 000000000..3a2ae67ea
+--- /dev/null
++++ b/arch/arm64/um/asm/memory.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_MEMORY_H
++#define _ASM_UM_ARM64_MEMORY_H
++
++#define untagged_addr(address) (address)
++#define untagged_addr_remote(mm, address) (address)
++
++#endif
+diff --git a/arch/arm64/um/asm/mman.h b/arch/arm64/um/asm/mman.h
+new file mode 100644
+index 000000000..56ab3b424
+--- /dev/null
++++ b/arch/arm64/um/asm/mman.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_MMAN_H
++#define _ASM_UM_ARM64_MMAN_H
++
++#include <asm-generic/mman.h>
++
++#endif
+diff --git a/arch/arm64/um/asm/perf_event.h b/arch/arm64/um/asm/perf_event.h
+new file mode 100644
+index 000000000..26374c04b
+--- /dev/null
++++ b/arch/arm64/um/asm/perf_event.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_PERF_EVENT_H
++#define _ASM_UM_ARM64_PERF_EVENT_H
++
++#include <asm/ptrace.h>
++
++/*
++ * UML has no host PMU interrupt frame.  Software perf events still need a
++ * minimal kernel frame for IP attribution and call-chain collection.  Keep
++ * this in UML's pt_regs representation instead of including arm64's native
++ * perf_event.h, whose pt_regs layout describes an EL1 exception frame.
++ */
++#define perf_arch_fetch_caller_regs(regs, __ip) do {                 \
++	PT_REGS_IP(regs) = (__ip);                                    \
++	PT_REGS_FP(regs) = (unsigned long)__builtin_frame_address(0);  \
++	PT_REGS_SP(regs) = (unsigned long)__builtin_frame_address(0);  \
++} while (0)
++
++#endif /* _ASM_UM_ARM64_PERF_EVENT_H */
+diff --git a/arch/arm64/um/asm/processor.h b/arch/arm64/um/asm/processor.h
+new file mode 100644
+index 000000000..9f5bdb994
+--- /dev/null
++++ b/arch/arm64/um/asm/processor.h
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_PROCESSOR_H
++#define _ASM_UM_ARM64_PROCESSOR_H
++
++#define STACKSLOTS_PER_LINE 4
++
++#include <linux/time-internal.h>
++#include <sysdep/faultinfo.h>
++
++struct arch_thread {
++	struct faultinfo faultinfo;
++};
++
++#define INIT_ARCH_THREAD { .faultinfo = { 0, 0, 0 } }
++
++static inline void arch_flush_thread(struct arch_thread *thread)
++{
++}
++
++static inline void arch_copy_thread(struct arch_thread *from,
++				    struct arch_thread *to)
++{
++}
++
++#define current_sp() ({ void *sp; asm("mov %0, sp" : "=r"(sp)); sp; })
++#define current_bp() ({ unsigned long fp; asm("mov %0, x29" : "=r"(fp)); fp; })
++
++#define KSTK_EIP(task) UPT_IP(&(task)->thread.regs.regs)
++#define KSTK_ESP(task) KSTK_REG(task, HOST_SP)
++#define KSTK_EBP(task) KSTK_REG(task, HOST_FP)
++
++static __always_inline void cpu_relax(void)
++{
++	if (time_travel_mode == TT_MODE_INFCPU ||
++	    time_travel_mode == TT_MODE_EXTERNAL)
++		time_travel_ndelay(1);
++	else
++		asm volatile("yield" : : : "memory");
++}
++
++#define task_pt_regs(task) (&(task)->thread.regs)
++
++#include <asm/processor-generic.h>
++
++#endif
+diff --git a/arch/arm64/um/asm/ptrace-abi.h b/arch/arm64/um/asm/ptrace-abi.h
+new file mode 100644
+index 000000000..3afa6ed84
+--- /dev/null
++++ b/arch/arm64/um/asm/ptrace-abi.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_PTRACE_ABI_H
++#define _ASM_UM_ARM64_PTRACE_ABI_H
++
++#define PTRACE_GETREGS 12
++#define PTRACE_SETREGS 13
++#define PTRACE_GETFPREGS 14
++#define PTRACE_SETFPREGS 15
++#define PTRACE_OLDSETOPTIONS 21
++#define PTRACE_GET_THREAD_AREA 25
++#define PTRACE_SET_THREAD_AREA 26
++#define PTRACE_SYSEMU 31
++#define PTRACE_SYSEMU_SINGLESTEP 32
++
++#endif
+diff --git a/arch/arm64/um/asm/ptrace.h b/arch/arm64/um/asm/ptrace.h
+new file mode 100644
+index 000000000..b71733c83
+--- /dev/null
++++ b/arch/arm64/um/asm/ptrace.h
+@@ -0,0 +1,53 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_PTRACE_H
++#define _ASM_UM_ARM64_PTRACE_H
++
++#ifndef __ASSEMBLER__
++
++enum {
++	REGSET_GENERAL,
++	REGSET_FP,
++};
++
++#include <linux/errno.h>
++#include <linux/types.h>
++#include <asm/ptrace-generic.h>
++
++#define user_mode(state) UPT_IS_USER(&(state)->regs)
++
++#define PT_REGS_X(state, n) UPT_X(&(state)->regs, n)
++#define PT_REGS_FP(state) UPT_FP(&(state)->regs)
++#define PT_REGS_LR(state) UPT_LR(&(state)->regs)
++#define PT_REGS_PSTATE(state) UPT_PSTATE(&(state)->regs)
++#define PT_REGS_ORIG_SYSCALL(state) PT_REGS_X(state, 8)
++#define PT_REGS_SYSCALL_RET(state) PT_REGS_X(state, 0)
++
++#define PT_REGS_SET_SYSCALL_RETURN(state, result) \
++	(PT_REGS_SYSCALL_RET(state) = (result))
++
++#define profile_pc(state) PT_REGS_IP(state)
++#define user_stack_pointer(state) PT_REGS_SP(state)
++
++static inline long regs_return_value(struct pt_regs *regs)
++{
++	return PT_REGS_SYSCALL_RET(regs);
++}
++
++static inline int ptrace_get_thread_area(struct task_struct *child, int index,
++					 void __user *address)
++{
++	return -EIO;
++}
++
++static inline int ptrace_set_thread_area(struct task_struct *child, int index,
++					 void __user *address)
++{
++	return -EIO;
++}
++
++extern void arch_switch_to(struct task_struct *to);
++
++extern bool uml_arm64_valid_user_pstate(unsigned long *pstate);
++
++#endif /* !__ASSEMBLER__ */
++#endif
+diff --git a/arch/arm64/um/asm/rqspinlock.h b/arch/arm64/um/asm/rqspinlock.h
+new file mode 100644
+index 000000000..5f53dc9da
+--- /dev/null
++++ b/arch/arm64/um/asm/rqspinlock.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __ASM_UM_ARM64_RQSPINLOCK_H
++#define __ASM_UM_ARM64_RQSPINLOCK_H
++
++/* UML has no architectural timer event stream.  The generic resilient
++ * queued-spinlock wait loop uses ordinary acquire polling and timeout checks.
++ */
++#include <asm-generic/rqspinlock.h>
++
++#endif /* __ASM_UM_ARM64_RQSPINLOCK_H */
+diff --git a/arch/arm64/um/asm/segment.h b/arch/arm64/um/asm/segment.h
+new file mode 100644
+index 000000000..a95be13e1
+--- /dev/null
++++ b/arch/arm64/um/asm/segment.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_SEGMENT_H
++#define _ASM_UM_ARM64_SEGMENT_H
++
++/* AArch64 uses TPIDR_EL0 rather than descriptor-table TLS slots. */
++#define GDT_ENTRY_TLS_ENTRIES 0
++
++#endif
+diff --git a/arch/arm64/um/asm/set_memory.h b/arch/arm64/um/asm/set_memory.h
+new file mode 100644
+index 000000000..6fa932ed0
+--- /dev/null
++++ b/arch/arm64/um/asm/set_memory.h
+@@ -0,0 +1,53 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_SET_MEMORY_H
++#define _ASM_UM_ARM64_SET_MEMORY_H
++
++#include <linux/mm_types.h>
++
++/* UML installs kernel memory outside every guest-user address-space generation
++ * and applies its static W^X protections when those host mappings are created.
++ * There is no guest-visible direct-map alias to modify later: secret-memory
++ * pages become visible only through the owning Linux mm's mappings.
++ */
++static inline int set_memory_ro(unsigned long address, int pages)
++{
++	return 0;
++}
++
++static inline int set_memory_rw(unsigned long address, int pages)
++{
++	return 0;
++}
++
++static inline int set_memory_x(unsigned long address, int pages)
++{
++	return 0;
++}
++
++static inline int set_memory_nx(unsigned long address, int pages)
++{
++	return 0;
++}
++
++static inline int set_direct_map_invalid_noflush(struct page *page)
++{
++	return 0;
++}
++
++static inline int set_direct_map_default_noflush(struct page *page)
++{
++	return 0;
++}
++
++static inline int set_direct_map_valid_noflush(struct page *page,
++					unsigned int pages, bool valid)
++{
++	return 0;
++}
++
++static inline bool kernel_page_present(struct page *page)
++{
++	return true;
++}
++
++#endif
+diff --git a/arch/arm64/um/asm/signal.h b/arch/arm64/um/asm/signal.h
+new file mode 100644
+index 000000000..99fd33b71
+--- /dev/null
++++ b/arch/arm64/um/asm/signal.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_SIGNAL_H
++#define _ASM_UM_ARM64_SIGNAL_H
++
++#include <uapi/asm/signal.h>
++#include <uapi/asm/siginfo.h>
++
++static inline void __user *arch_untagged_si_addr(void __user *address,
++		unsigned long signal, unsigned long code)
++{
++	return address;
++}
++#define arch_untagged_si_addr arch_untagged_si_addr
++
++#endif
+diff --git a/arch/arm64/um/asm/spinlock.h b/arch/arm64/um/asm/spinlock.h
+new file mode 100644
+index 000000000..528c1166d
+--- /dev/null
++++ b/arch/arm64/um/asm/spinlock.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __ASM_UM_ARM64_SPINLOCK_H
++#define __ASM_UM_ARM64_SPINLOCK_H
++
++/*
++ * UML tasks retain their kernel stacks in host pthreads, and those pthreads
++ * can resume on a different virtual CPU.  Queued spinlocks encode a waiter's
++ * CPU and nesting level in per-CPU MCS nodes; a suspended and later migrated
++ * host carrier makes that representation needlessly fragile.  Ticket locks
++ * keep all waiter state in the lock word and only require the native arm64
++ * atomic operations that the UML kernel already uses.
++ */
++#include <asm/processor.h>
++#include <asm-generic/ticket_spinlock.h>
++#include <asm/qrwlock.h>
++
++#define smp_mb__after_spinlock() smp_mb()
++
++#endif /* __ASM_UM_ARM64_SPINLOCK_H */
+diff --git a/arch/arm64/um/asm/syscall.h b/arch/arm64/um/asm/syscall.h
+new file mode 100644
+index 000000000..9dfdeb2cc
+--- /dev/null
++++ b/arch/arm64/um/asm/syscall.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_SYSCALL_H
++#define _ASM_UM_ARM64_SYSCALL_H
++
++#include <asm/syscall-generic.h>
++#include <uapi/linux/audit.h>
++
++typedef asmlinkage long (*sys_call_ptr_t)(unsigned long, unsigned long,
++		unsigned long, unsigned long, unsigned long, unsigned long);
++
++extern const sys_call_ptr_t sys_call_table[];
++
++static inline int syscall_get_arch(struct task_struct *task)
++{
++	return AUDIT_ARCH_AARCH64;
++}
++
++#endif
+diff --git a/arch/arm64/um/asm/user.h b/arch/arm64/um/asm/user.h
+new file mode 100644
+index 000000000..5a52cb113
+--- /dev/null
++++ b/arch/arm64/um/asm/user.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_USER_H
++#define _ASM_UM_ARM64_USER_H
++
++struct user_regs_struct {
++	unsigned long regs[31];
++	unsigned long sp;
++	unsigned long pc;
++	unsigned long pstate;
++};
++
++#endif
+diff --git a/arch/arm64/um/asm/vdso/clocksource.h b/arch/arm64/um/asm/vdso/clocksource.h
+new file mode 100644
+index 000000000..366bc01cc
+--- /dev/null
++++ b/arch/arm64/um/asm/vdso/clocksource.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_ARM64_ASM_VDSO_CLOCKSOURCE_H
++#define __UM_ARM64_ASM_VDSO_CLOCKSOURCE_H
++
++/* UML exposes time through Linux syscalls rather than a native guest vDSO.
++ * Keep a private enum value so the generic time namespace data layout can be
++ * built while every UML clocksource continues to publish VDSO_CLOCKMODE_NONE.
++ */
++#define VDSO_ARCH_CLOCKMODES VDSO_CLOCKMODE_UML
++
++#endif
+diff --git a/arch/arm64/um/asm/vdso/gettimeofday.h b/arch/arm64/um/asm/vdso/gettimeofday.h
+new file mode 100644
+index 000000000..d78e4d728
+--- /dev/null
++++ b/arch/arm64/um/asm/vdso/gettimeofday.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_ARM64_ASM_VDSO_GETTIMEOFDAY_H
++#define __UM_ARM64_ASM_VDSO_GETTIMEOFDAY_H
++
++#include <uapi/linux/time.h>
++
++/* arm64 UML does not install executable guest vDSO code.  These fallbacks
++ * satisfy the generic time-data contract used by time namespaces; any future
++ * guest vDSO must replace them with the normal translated syscall gateway.
++ */
++static __always_inline u64 __arch_get_hw_counter(
++	s32 clock_mode, const struct vdso_time_data *vd)
++{
++	(void)clock_mode;
++	(void)vd;
++	return 0;
++}
++
++static __always_inline long clock_gettime_fallback(
++	clockid_t clock, struct __kernel_timespec *time)
++{
++	(void)clock;
++	(void)time;
++	return -38;
++}
++
++static __always_inline long gettimeofday_fallback(
++	struct __kernel_old_timeval *time, struct timezone *zone)
++{
++	(void)time;
++	(void)zone;
++	return -38;
++}
++
++static __always_inline long clock_getres_fallback(
++	clockid_t clock, struct __kernel_timespec *resolution)
++{
++	(void)clock;
++	(void)resolution;
++	return -38;
++}
++
++#endif
+diff --git a/arch/arm64/um/asm/vdso/processor.h b/arch/arm64/um/asm/vdso/processor.h
+new file mode 100644
+index 000000000..ba0b08726
+--- /dev/null
++++ b/arch/arm64/um/asm/vdso/processor.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_ARM64_ASM_VDSO_PROCESSOR_H
++#define __UM_ARM64_ASM_VDSO_PROCESSOR_H
++
++/* cpu_relax() is already supplied by the UML processor header. */
++
++#endif
+diff --git a/arch/arm64/um/asm/vdso/vsyscall.h b/arch/arm64/um/asm/vdso/vsyscall.h
+new file mode 100644
+index 000000000..d7229f500
+--- /dev/null
++++ b/arch/arm64/um/asm/vdso/vsyscall.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_ARM64_ASM_VDSO_VSYSCALL_H
++#define __UM_ARM64_ASM_VDSO_VSYSCALL_H
++
++#include <asm-generic/vdso/vsyscall.h>
++
++#endif
+diff --git a/arch/arm64/um/asm/vm-flags.h b/arch/arm64/um/asm/vm-flags.h
+new file mode 100644
+index 000000000..9e14ca1b7
+--- /dev/null
++++ b/arch/arm64/um/asm/vm-flags.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_VM_FLAGS_H
++#define _ASM_UM_ARM64_VM_FLAGS_H
++
++/* AArch64 UML uses the generic executable-data personality defaults. */
++
++#endif
+diff --git a/arch/arm64/um/asm/word-at-a-time.h b/arch/arm64/um/asm/word-at-a-time.h
+new file mode 100644
+index 000000000..d7aa132e1
+--- /dev/null
++++ b/arch/arm64/um/asm/word-at-a-time.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_ARM64_WORD_AT_A_TIME_H
++#define __UM_ARM64_WORD_AT_A_TIME_H
++
++#include <asm-generic/word-at-a-time.h>
++#include <asm/page.h>
++
++/*
++ * The native arm64 implementation uses MTE controls and architectural
++ * exception tables.  A UML kernel executes as an unprivileged Darwin task,
++ * so read only up to the current UML page boundary and zero-pad the rest.
++ */
++static inline unsigned long load_unaligned_zeropad(const void *addr)
++{
++	const unsigned char *src = addr;
++	unsigned long value = 0;
++	unsigned long offset = (unsigned long)addr & (PAGE_SIZE - 1);
++	unsigned int count = PAGE_SIZE - offset;
++	unsigned int i;
++
++	if (count > sizeof(value))
++		count = sizeof(value);
++
++#ifdef __AARCH64EB__
++	for (i = 0; i < count; i++)
++		value |= (unsigned long)src[i] <<
++			 ((sizeof(value) - 1 - i) * 8);
++#else
++	for (i = 0; i < count; i++)
++		value |= (unsigned long)src[i] << (i * 8);
++#endif
++	return value;
++}
++
++#endif
+diff --git a/arch/arm64/um/bugs.c b/arch/arm64/um/bugs.c
+new file mode 100644
+index 000000000..87679e51b
+--- /dev/null
++++ b/arch/arm64/um/bugs.c
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <arch.h>
++#include <sysdep/ptrace.h>
++
++void arch_check_bugs(void)
++{
++}
++
++void arch_examine_signal(int sig, struct uml_pt_regs *regs)
++{
++}
+diff --git a/arch/arm64/um/delay.c b/arch/arm64/um/delay.c
+new file mode 100644
+index 000000000..d4648ec60
+--- /dev/null
++++ b/arch/arm64/um/delay.c
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/delay.h>
++#include <linux/export.h>
++#include <linux/kernel.h>
++
++void __delay(unsigned long loops)
++{
++	while (loops--)
++		asm volatile("yield" : : : "memory");
++}
++EXPORT_SYMBOL(__delay);
++
++void __const_udelay(unsigned long xloops)
++{
++	u64 loops = (u64)xloops * loops_per_jiffy * HZ;
++
++	__delay((loops >> 32) + 1);
++}
++EXPORT_SYMBOL(__const_udelay);
++
++void __udelay(unsigned long usecs)
++{
++	__const_udelay(usecs * 0x10c7UL);
++}
++EXPORT_SYMBOL(__udelay);
++
++void __ndelay(unsigned long nsecs)
++{
++	__const_udelay(nsecs * 5UL);
++}
++EXPORT_SYMBOL(__ndelay);
+diff --git a/arch/arm64/um/fault.c b/arch/arm64/um/fault.c
+new file mode 100644
+index 000000000..a5b97e6eb
+--- /dev/null
++++ b/arch/arm64/um/fault.c
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <arch.h>
++#include <linux/extable.h>
++#include <asm/extable.h>
++#include <sysdep/ptrace.h>
++
++int arch_fixup(unsigned long address, struct uml_pt_regs *regs)
++{
++	const struct exception_table_entry *fixup;
++
++	fixup = search_exception_tables(address);
++	if (!fixup)
++		return 0;
++
++	UPT_IP(regs) = (unsigned long)&fixup->fixup + fixup->fixup;
++	return 1;
++}
+diff --git a/arch/arm64/um/hwcap.c b/arch/arm64/um/hwcap.c
+new file mode 100644
+index 000000000..0a64bea31
+--- /dev/null
++++ b/arch/arm64/um/hwcap.c
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/init.h>
++#include <asm/elf.h>
++#include <init.h>
++#include <os.h>
++
++unsigned long uml_arm64_hwcap, uml_arm64_hwcap2;
++
++static int __init uml_arm64_hwcap_init(void)
++{
++	uml_arm64_hwcap = os_host_hwcap(0);
++	uml_arm64_hwcap2 = os_host_hwcap(1);
++	return 0;
++}
++early_initcall(uml_arm64_hwcap_init);
+diff --git a/arch/arm64/um/mem.c b/arch/arm64/um/mem.c
+new file mode 100644
+index 000000000..e4bf1f541
+--- /dev/null
++++ b/arch/arm64/um/mem.c
+@@ -0,0 +1,8 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/mm.h>
++
++const char *arch_vma_name(struct vm_area_struct *vma)
++{
++	return NULL;
++}
+diff --git a/arch/arm64/um/os-Linux/Makefile b/arch/arm64/um/os-Linux/Makefile
+new file mode 100644
+index 000000000..365950523
+--- /dev/null
++++ b/arch/arm64/um/os-Linux/Makefile
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: GPL-2.0
++
++obj-y = registers.o mcontext.o hwcap.o
++
++USER_OBJS := $(obj-y)
++
++include $(srctree)/arch/um/scripts/Makefile.rules
+diff --git a/arch/arm64/um/os-Linux/hwcap.c b/arch/arm64/um/os-Linux/hwcap.c
+new file mode 100644
+index 000000000..cba1d6e34
+--- /dev/null
++++ b/arch/arm64/um/os-Linux/hwcap.c
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <sys/auxv.h>
++
++/*
++ * Guest userspace executes natively on the host CPU, so advertise the
++ * host's features, minus those whose state UML does not context switch
++ * (SVE/SME/MTE register state is not saved for guest tasks yet).
++ */
++unsigned long os_host_hwcap(int which)
++{
++	unsigned long v = getauxval(which ? AT_HWCAP2 : AT_HWCAP);
++
++	if (!which) {
++		v &= ~(1UL << 22);	/* HWCAP_SVE */
++	} else {
++		v &= ~((1UL << 1) |	/* HWCAP2_SVE2 */
++		       (1UL << 18) |	/* HWCAP2_MTE */
++		       (1UL << 23));	/* HWCAP2_SME */
++	}
++	return v;
++}
+diff --git a/arch/arm64/um/os-Linux/mcontext.c b/arch/arm64/um/os-Linux/mcontext.c
+new file mode 100644
+index 000000000..5d1da72d2
+--- /dev/null
++++ b/arch/arm64/um/os-Linux/mcontext.c
+@@ -0,0 +1,174 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Move guest registers between UML's pt_regs and the arm64 signal frame the
++ * stub process receives (seccomp mode).
++ */
++#include <errno.h>
++#include <string.h>
++#include <stddef.h>
++#include <sys/ucontext.h>
++#include <asm/sigcontext.h>
++#include <sysdep/ptrace.h>
++#include <sysdep/mcontext.h>
++#include <sysdep/faultinfo.h>
++#include <arch.h>
++
++void get_regs_from_mc(struct uml_pt_regs *regs, mcontext_t *mc)
++{
++	int i;
++
++	for (i = 0; i < 31; i++)
++		regs->gp[HOST_X0 + i] = mc->regs[i];
++	regs->gp[HOST_SP] = mc->sp;
++	regs->gp[HOST_IP] = mc->pc;
++	regs->gp[HOST_PSTATE] = mc->pstate;
++	/* At a trap x0 still holds the first syscall argument. */
++	regs->gp[HOST_ORIG_X0] = mc->regs[0];
++}
++
++void get_mc_from_regs(struct uml_pt_regs *regs, mcontext_t *mc,
++		      int single_stepping)
++{
++	int i;
++
++	for (i = 0; i < 31; i++)
++		mc->regs[i] = regs->gp[HOST_X0 + i];
++	mc->sp = regs->gp[HOST_SP];
++	mc->pc = regs->gp[HOST_IP];
++	/* Userspace may only change the flags it owns (NZCV etc.). */
++	mc->pstate = regs->gp[HOST_PSTATE] & 0xf0000000UL;
++	(void)single_stepping;
++}
++
++void mc_set_rip(void *_mc, void *target)
++{
++	mcontext_t *mc = _mc;
++
++	mc->pc = (unsigned long)target;
++}
++
++/* Walk the __reserved record list of an arm64 sigcontext. */
++static struct _aarch64_ctx *find_record(mcontext_t *mc, unsigned int magic,
++					void *limit)
++{
++	unsigned char *p = (unsigned char *)mc->__reserved;
++	unsigned char *end = p + sizeof(mc->__reserved);
++
++	if ((void *)end > limit)
++		end = limit;
++	while (p + sizeof(struct _aarch64_ctx) <= end) {
++		struct _aarch64_ctx *h = (void *)p;
++
++		if (h->magic == 0 || h->size < sizeof(*h))
++			return NULL;
++		if (p + h->size > end)
++			return NULL;
++		if (h->magic == magic)
++			return h;
++		p += h->size;
++	}
++	return NULL;
++}
++
++void arm64_faultinfo_from_mc(struct faultinfo *fi, mcontext_t *mc)
++{
++	struct esr_context *esr;
++	unsigned long ec = 0, val = 0;
++
++	fi->cr2 = mc->fault_address;
++	fi->error_code = 0;
++	fi->trap_no = 0;
++
++	esr = (void *)find_record(mc, ESR_MAGIC, (void *)(mc + 1));
++	if (esr) {
++		val = esr->esr;
++		ec = val >> 26;
++	}
++
++	switch (ec) {
++	case 0x24:	/* data abort from a lower EL */
++	case 0x25:	/* data abort, same EL */
++		fi->trap_no = UML_ARM64_FAULT_PAGE;
++		/* WnR, unless it was a cache maintenance op (CM) */
++		if ((val & (1UL << 6)) && !(val & (1UL << 8)))
++			fi->error_code |= UML_ARM64_FAULT_WRITE;
++		break;
++	case 0x20:	/* instruction abort from a lower EL */
++	case 0x21:
++		fi->trap_no = UML_ARM64_FAULT_PAGE;
++		fi->error_code |= UML_ARM64_FAULT_EXECUTE;
++		break;
++	default:
++		/* No ESR (e.g. kernel-side fault): assume a fixable read. */
++		if (!esr)
++			fi->trap_no = UML_ARM64_FAULT_PAGE;
++		break;
++	}
++}
++
++static struct fpsimd_context *stub_fpsimd(struct stub_data *data,
++					  mcontext_t *mc)
++{
++	void *limit = data->sigstack + sizeof(data->sigstack);
++	struct fpsimd_context *fp;
++
++	fp = (void *)find_record(mc, FPSIMD_MAGIC, limit);
++	if (!fp || fp->head.size < sizeof(*fp))
++		return NULL;
++	if ((void *)(fp + 1) > limit)
++		return NULL;
++	return fp;
++}
++
++/* regs->fp holds a struct user_fpsimd_state: vregs[32], fpsr, fpcr, pad. */
++#define UML_FPSIMD_SIZE (32 * 16 + 16)
++
++int get_stub_state(struct uml_pt_regs *regs, struct stub_data *data,
++		   unsigned long *fp_size_out)
++{
++	mcontext_t *mc = (void *)&data->sigstack[data->mctx_offset];
++	struct fpsimd_context *fp;
++	unsigned int *ctl;
++
++	if (fp_size_out)
++		*fp_size_out = UML_FPSIMD_SIZE;
++	if (UML_FPSIMD_SIZE > host_fp_size)
++		return -ENOSPC;
++
++	get_regs_from_mc(regs, mc);
++	regs->gp[HOST_TPIDR] = data->arch_data.tpidr_el0;
++
++	fp = stub_fpsimd(data, mc);
++	if (!fp)
++		return -EINVAL;
++	memcpy(regs->fp, fp->vregs, sizeof(fp->vregs));
++	ctl = (unsigned int *)((char *)regs->fp + sizeof(fp->vregs));
++	ctl[0] = fp->fpsr;
++	ctl[1] = fp->fpcr;
++	return 0;
++}
++
++int set_stub_state(struct uml_pt_regs *regs, struct stub_data *data,
++		   int single_stepping)
++{
++	mcontext_t *mc = (void *)&data->sigstack[data->mctx_offset];
++	struct fpsimd_context *fp;
++	unsigned int *ctl;
++
++	if ((unsigned long)mc < (unsigned long)data->sigstack ||
++	    (unsigned long)mc > (unsigned long)data->sigstack +
++				sizeof(data->sigstack) - sizeof(*mc))
++		return -EINVAL;
++
++	get_mc_from_regs(regs, mc, single_stepping);
++	data->arch_data.tpidr_el0 = regs->gp[HOST_TPIDR];
++
++	fp = stub_fpsimd(data, mc);
++	if (!fp)
++		return -EINVAL;
++	memcpy(fp->vregs, regs->fp, sizeof(fp->vregs));
++	ctl = (unsigned int *)((char *)regs->fp + sizeof(fp->vregs));
++	fp->fpsr = ctl[0];
++	fp->fpcr = ctl[1];
++	return 0;
++}
+diff --git a/arch/arm64/um/os-Linux/registers.c b/arch/arm64/um/os-Linux/registers.c
+new file mode 100644
+index 000000000..9910fefa1
+--- /dev/null
++++ b/arch/arm64/um/os-Linux/registers.c
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <errno.h>
++#include <string.h>
++#include <sys/ptrace.h>
++#include <sys/uio.h>
++#include <linux/elf.h>
++#include <longjmp.h>
++#include <sysdep/ptrace_user.h>
++#include <registers.h>
++
++unsigned long host_fp_size;
++
++/* Only used by the ptrace backend, which arm64 does not support. */
++int get_fp_registers(int pid, unsigned long *regs)
++{
++	struct iovec iov = { .iov_base = regs, .iov_len = host_fp_size };
++
++	if (ptrace(PTRACE_GETREGSET, pid, NT_PRFPREG, &iov) < 0)
++		return -errno;
++	return 0;
++}
++
++int put_fp_registers(int pid, unsigned long *regs)
++{
++	struct iovec iov = { .iov_base = regs, .iov_len = host_fp_size };
++
++	if (ptrace(PTRACE_SETREGSET, pid, NT_PRFPREG, &iov) < 0)
++		return -errno;
++	return 0;
++}
++
++int arch_init_registers(int pid)
++{
++	return 0;
++}
++
++unsigned long get_thread_reg(int reg, jmp_buf *buf)
++{
++	switch (reg) {
++	case HOST_IP:
++		return buf[0]->pc;
++	case HOST_SP:
++		return buf[0]->sp;
++	case HOST_FP:
++		return buf[0]->fp;
++	default:
++		return 0;
++	}
++}
++
++/* ptrace backend only (unsupported on arm64): use the PRSTATUS regset. */
++int ptrace_getregs(long pid, unsigned long *regs)
++{
++	struct iovec iov = { .iov_base = regs, .iov_len = 34 * sizeof(long) };
++
++	if (ptrace(PTRACE_GETREGSET, pid, NT_PRSTATUS, &iov) < 0)
++		return -errno;
++	return 0;
++}
++
++int ptrace_setregs(long pid, unsigned long *regs)
++{
++	struct iovec iov = { .iov_base = regs, .iov_len = 34 * sizeof(long) };
++
++	if (ptrace(PTRACE_SETREGSET, pid, NT_PRSTATUS, &iov) < 0)
++		return -errno;
++	return 0;
++}
+diff --git a/arch/arm64/um/ptrace.c b/arch/arm64/um/ptrace.c
+new file mode 100644
+index 000000000..52e976dc7
+--- /dev/null
++++ b/arch/arm64/um/ptrace.c
+@@ -0,0 +1,166 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/bits.h>
++#include <linux/elf.h>
++#include <linux/regset.h>
++#include <linux/sched.h>
++#include <linux/uaccess.h>
++#include <asm/ptrace.h>
++#include <asm/user.h>
++
++static int register_index(int regno)
++{
++	if (regno < 0 || regno >= UM_FRAME_SIZE ||
++	    (regno & (sizeof(unsigned long) - 1)))
++		return -EINVAL;
++	return regno / sizeof(unsigned long);
++}
++
++unsigned long getreg(struct task_struct *child, int regno)
++{
++	int index = register_index(regno);
++
++	if (index < 0)
++		return 0;
++	return child->thread.regs.regs.gp[index];
++}
++
++/*
++ * Native arm64 clears these bits from a PSTATE that a signal frame or a tracer
++ * supplies (SPSR_EL1_AARCH64_RES0_BITS).  SS is not the task's either:
++ * begin_guest_step() sets it for the one entry that PTRACE_SINGLESTEP asks
++ * for, and the engine steps on it whenever it is set.
++ */
++#define UML_ARM64_PSTATE_RES0 \
++	(GENMASK_ULL(63, 32) | GENMASK_ULL(27, 26) | GENMASK_ULL(23, 22) | \
++	 GENMASK_ULL(20, 13) | BIT_ULL(5))
++#define UML_ARM64_PSTATE_SS		BIT_ULL(21)
++#define UML_ARM64_PSTATE_NZCV		GENMASK_ULL(31, 28)
++/* EL0t in AArch64 state has M[4:0] zero, and EL0 cannot mask D, A, I or F. */
++#define UML_ARM64_PSTATE_MODE_DAIF	(GENMASK_ULL(9, 6) | GENMASK_ULL(4, 0))
++
++/*
++ * Keep the bits of a user-supplied PSTATE that userspace owns: NZCV, TCO, DIT,
++ * SSBS and BTYPE.  A mode or DAIF bit makes it invalid; like native
++ * valid_user_regs(), reduce it to NZCV and report that, so rt_sigreturn raises
++ * SIGSEGV and a tracer's register write fails with -EINVAL.
++ */
++bool uml_arm64_valid_user_pstate(unsigned long *pstate)
++{
++	*pstate &= ~(UML_ARM64_PSTATE_RES0 | UML_ARM64_PSTATE_SS);
++	if (!(*pstate & UML_ARM64_PSTATE_MODE_DAIF))
++		return true;
++	*pstate &= UML_ARM64_PSTATE_NZCV;
++	return false;
++}
++
++int putreg(struct task_struct *child, int regno, unsigned long value)
++{
++	int index = register_index(regno);
++
++	if (index < 0)
++		return index;
++	if (index == HOST_PSTATE && !uml_arm64_valid_user_pstate(&value))
++		return -EINVAL;
++	child->thread.regs.regs.gp[index] = value;
++	return 0;
++}
++
++int peek_user(struct task_struct *child, long addr, long data)
++{
++	unsigned long value;
++
++	if (register_index(addr) < 0)
++		return -EIO;
++	value = getreg(child, addr);
++	return put_user(value, (unsigned long __user *)data);
++}
++
++int poke_user(struct task_struct *child, long addr, long data)
++{
++	if (register_index(addr) < 0)
++		return -EIO;
++	return putreg(child, addr, data);
++}
++
++long subarch_ptrace(struct task_struct *child, long request,
++		    unsigned long addr, unsigned long data)
++{
++	return -EIO;
++}
++
++static int genregs_get(struct task_struct *target,
++		       const struct user_regset *regset, struct membuf to)
++{
++	membuf_write(&to, target->thread.regs.regs.gp,
++		     sizeof(struct user_regs_struct));
++	return 0;
++}
++
++static int genregs_set(struct task_struct *target,
++		       const struct user_regset *regset,
++		       unsigned int pos, unsigned int count,
++		       const void *kbuf, const void __user *ubuf)
++{
++	unsigned long regs[sizeof(struct user_regs_struct) /
++			   sizeof(unsigned long)];
++	int ret;
++
++	memcpy(regs, target->thread.regs.regs.gp, sizeof(regs));
++	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, regs, 0,
++				 sizeof(regs));
++	if (ret)
++		return ret;
++	if (!uml_arm64_valid_user_pstate(&regs[HOST_PSTATE]))
++		return -EINVAL;
++	memcpy(target->thread.regs.regs.gp, regs, sizeof(regs));
++	return 0;
++}
++
++static int fpregs_get(struct task_struct *target,
++		      const struct user_regset *regset, struct membuf to)
++{
++	membuf_write(&to, target->thread.regs.regs.fp, host_fp_size);
++	return 0;
++}
++
++static int fpregs_set(struct task_struct *target,
++		      const struct user_regset *regset,
++		      unsigned int pos, unsigned int count,
++		      const void *kbuf, const void __user *ubuf)
++{
++	return user_regset_copyin(&pos, &count, &kbuf, &ubuf,
++		target->thread.regs.regs.fp, 0, host_fp_size);
++}
++
++static const struct user_regset uml_arm64_regsets[] = {
++	[REGSET_GENERAL] = {
++		USER_REGSET_NOTE_TYPE(PRSTATUS),
++		.n = sizeof(struct user_regs_struct) / sizeof(unsigned long),
++		.size = sizeof(unsigned long),
++		.align = sizeof(unsigned long),
++		.regset_get = genregs_get,
++		.set = genregs_set,
++	},
++	[REGSET_FP] = {
++		USER_REGSET_NOTE_TYPE(PRFPREG),
++		.n = sizeof(elf_fpregset_t) / sizeof(unsigned long),
++		.size = sizeof(unsigned long),
++		.align = sizeof(unsigned long),
++		.regset_get = fpregs_get,
++		.set = fpregs_set,
++	},
++};
++
++static const struct user_regset_view uml_arm64_view = {
++	.name = "aarch64",
++	.e_machine = EM_AARCH64,
++	.regsets = uml_arm64_regsets,
++	.n = ARRAY_SIZE(uml_arm64_regsets),
++};
++
++const struct user_regset_view *
++task_user_regset_view(struct task_struct *task)
++{
++	return &uml_arm64_view;
++}
+diff --git a/arch/arm64/um/setjmp.S b/arch/arm64/um/setjmp.S
+new file mode 100644
+index 000000000..62840a35a
+--- /dev/null
++++ b/arch/arm64/um/setjmp.S
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * The UML jmp_buf saves AAPCS64 callee-saved registers followed by fp, lr,
++ * sp, and the continuation PC.  Keep this layout in sync with
++ * shared/sysdep/archsetjmp.h; the C declarations are renamed by arch/um's
++ * KBUILD_CFLAGS so these never collide with libc's setjmp/longjmp.
++ */
++#ifdef __APPLE__
++#define UML_C_SYMBOL(name) _ ## name
++#else
++#define UML_C_SYMBOL(name) name
++#endif
++
++	.text
++	.p2align 2
++	.globl UML_C_SYMBOL(kernel_setjmp)
++UML_C_SYMBOL(kernel_setjmp):
++	stp	x19, x20, [x0, #0]
++	stp	x21, x22, [x0, #16]
++	stp	x23, x24, [x0, #32]
++	stp	x25, x26, [x0, #48]
++	stp	x27, x28, [x0, #64]
++	stp	x29, x30, [x0, #80]
++	mov	x1, sp
++	str	x1, [x0, #96]
++	str	x30, [x0, #104]
++	mov	w0, wzr
++	ret
++
++	.p2align 2
++	.globl UML_C_SYMBOL(kernel_longjmp)
++UML_C_SYMBOL(kernel_longjmp):
++	ldp	x19, x20, [x0, #0]
++	ldp	x21, x22, [x0, #16]
++	ldp	x23, x24, [x0, #32]
++	ldp	x25, x26, [x0, #48]
++	ldp	x27, x28, [x0, #64]
++	ldp	x29, x30, [x0, #80]
++	ldr	x16, [x0, #104]
++	ldr	x17, [x0, #96]
++	mov	sp, x17
++	mov	w0, w1
++	br	x16
+diff --git a/arch/arm64/um/shared/sysdep/archsetjmp.h b/arch/arm64/um/shared/sysdep/archsetjmp.h
+new file mode 100644
+index 000000000..4bd330e1c
+--- /dev/null
++++ b/arch/arm64/um/shared/sysdep/archsetjmp.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _SYSDEP_UM_ARM64_ARCHSETJMP_H
++#define _SYSDEP_UM_ARM64_ARCHSETJMP_H
++
++struct __jmp_buf {
++	unsigned long x19;
++	unsigned long x20;
++	unsigned long x21;
++	unsigned long x22;
++	unsigned long x23;
++	unsigned long x24;
++	unsigned long x25;
++	unsigned long x26;
++	unsigned long x27;
++	unsigned long x28;
++	unsigned long fp;
++	unsigned long lr;
++	unsigned long sp;
++	unsigned long pc;
++};
++
++typedef struct __jmp_buf jmp_buf[1];
++
++#define JB_IP pc
++#define JB_SP sp
++
++unsigned long get_thread_reg(int reg, jmp_buf *buf);
++
++#endif
+diff --git a/arch/arm64/um/shared/sysdep/faultinfo.h b/arch/arm64/um/shared/sysdep/faultinfo.h
+new file mode 100644
+index 000000000..46a97ca78
+--- /dev/null
++++ b/arch/arm64/um/shared/sysdep/faultinfo.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _SYSDEP_UM_ARM64_FAULTINFO_H
++#define _SYSDEP_UM_ARM64_FAULTINFO_H
++
++struct faultinfo {
++	int error_code;
++	unsigned long cr2;
++	int trap_no;
++};
++
++#define UML_ARM64_FAULT_WRITE 2
++#define UML_ARM64_FAULT_EXECUTE 16
++#define UML_ARM64_FAULT_PAGE 14
++
++#define FAULT_WRITE(fi) ((fi).error_code & UML_ARM64_FAULT_WRITE)
++#define FAULT_EXECUTE(fi) ((fi).error_code & UML_ARM64_FAULT_EXECUTE)
++#define FAULT_ADDRESS(fi) ((fi).cr2)
++#define SEGV_IS_FIXABLE(fi) ((fi)->trap_no == UML_ARM64_FAULT_PAGE)
++#define PTRACE_FULL_FAULTINFO 1
++
++/*
++ * Record where a faulting nofault access resumes, with faulted set.  Only the
++ * fault handler reaches that point, so it is defined in assembly: a C label
++ * whose sole use is its address is dead code to the compiler, which deletes it
++ * and records the constant 1 instead.
++ */
++#define ___backtrack_faulted(faulted) do { \
++	unsigned long __uml_resume; \
++	asm volatile( \
++		"	mov	%w0, #0\n" \
++		"	adr	%1, 1f\n" \
++		"	str	%1, %2\n" \
++		"	b	2f\n" \
++		"1:	mov	%w0, #1\n" \
++		"2:\n" \
++		: "=&r" (faulted), "=&r" (__uml_resume), \
++		  "=m" (current->thread.segv_continue) \
++		: : "memory"); \
++} while (0)
++
++#endif
+diff --git a/arch/arm64/um/shared/sysdep/kernel-offsets.h b/arch/arm64/um/shared/sysdep/kernel-offsets.h
+new file mode 100644
+index 000000000..2e7f079f0
+--- /dev/null
++++ b/arch/arm64/um/shared/sysdep/kernel-offsets.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/stddef.h>
++#include <linux/sched.h>
++#include <linux/elf.h>
++#include <linux/crypto.h>
++#include <linux/kbuild.h>
++#include <linux/audit.h>
++#include <asm/mman.h>
++#include <asm/seccomp.h>
++
++void foo(void);
++
++void foo(void)
++{
++#include <common-offsets.h>
++}
+diff --git a/arch/arm64/um/shared/sysdep/mcontext.h b/arch/arm64/um/shared/sysdep/mcontext.h
+new file mode 100644
+index 000000000..31e0f9a4e
+--- /dev/null
++++ b/arch/arm64/um/shared/sysdep/mcontext.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __SYS_SIGCONTEXT_ARM64_H
++#define __SYS_SIGCONTEXT_ARM64_H
++
++#include <stub-data.h>
++
++struct faultinfo;
++
++extern void get_regs_from_mc(struct uml_pt_regs *, mcontext_t *);
++extern void get_mc_from_regs(struct uml_pt_regs *regs, mcontext_t *mc,
++			     int single_stepping);
++extern int get_stub_state(struct uml_pt_regs *regs, struct stub_data *data,
++			  unsigned long *fp_size_out);
++extern int set_stub_state(struct uml_pt_regs *regs, struct stub_data *data,
++			  int single_stepping);
++extern void arm64_faultinfo_from_mc(struct faultinfo *fi, mcontext_t *mc);
++
++#define GET_FAULTINFO_FROM_MC(fi, mc) arm64_faultinfo_from_mc(&(fi), (mc))
++
++#endif
+diff --git a/arch/arm64/um/shared/sysdep/ptrace.h b/arch/arm64/um/shared/sysdep/ptrace.h
+new file mode 100644
+index 000000000..2d9b7b827
+--- /dev/null
++++ b/arch/arm64/um/shared/sysdep/ptrace.h
+@@ -0,0 +1,66 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * arm64 UML register model for a Linux host.
++ *
++ * gp[] starts with the native struct user_pt_regs layout (x0-x30, sp, pc,
++ * pstate) so regsets and the stub's mcontext copy map 1:1.  Two host-only
++ * slots follow: the first syscall argument as passed (x0 doubles as the
++ * return register on arm64), and the syscall number reported by seccomp.
++ */
++#ifndef __SYSDEP_ARM64_PTRACE_H
++#define __SYSDEP_ARM64_PTRACE_H
++
++#include <generated/user_constants.h>
++#include <sysdep/faultinfo.h>
++
++#define MAX_REG_OFFSET (UM_FRAME_SIZE)
++#define MAX_REG_NR ((MAX_REG_OFFSET) / sizeof(unsigned long))
++
++#define REGS_X(r, n) ((r)[HOST_X0 + (n)])
++#define REGS_FP(r) ((r)[HOST_FP])
++#define REGS_LR(r) ((r)[HOST_LR])
++#define REGS_SP(r) ((r)[HOST_SP])
++#define REGS_IP(r) ((r)[HOST_IP])
++#define REGS_PSTATE(r) ((r)[HOST_PSTATE])
++
++#define UPT_X(r, n) REGS_X((r)->gp, n)
++#define UPT_FP(r) REGS_FP((r)->gp)
++#define UPT_LR(r) REGS_LR((r)->gp)
++#define UPT_SP(r) REGS_SP((r)->gp)
++#define UPT_IP(r) REGS_IP((r)->gp)
++#define UPT_PSTATE(r) REGS_PSTATE((r)->gp)
++#define UPT_ORIG_X0(r) ((r)->gp[HOST_ORIG_X0])
++
++#define UPT_SYSCALL_ARG1(r) UPT_ORIG_X0(r)
++#define UPT_SYSCALL_ARG2(r) UPT_X(r, 1)
++#define UPT_SYSCALL_ARG3(r) UPT_X(r, 2)
++#define UPT_SYSCALL_ARG4(r) UPT_X(r, 3)
++#define UPT_SYSCALL_ARG5(r) UPT_X(r, 4)
++#define UPT_SYSCALL_ARG6(r) UPT_X(r, 5)
++
++/* Re-execute the SVC: restore the clobbered first argument, back up PC. */
++#define UPT_RESTART_SYSCALL(r) do { \
++	UPT_X(r, 0) = UPT_ORIG_X0(r); \
++	UPT_IP(r) -= 4; \
++} while (0)
++
++extern unsigned long host_fp_size;
++
++struct uml_pt_regs {
++	unsigned long gp[MAX_REG_NR];
++	struct faultinfo faultinfo;
++	long syscall;
++	int is_user;
++	/* FPSIMD state: struct user_fpsimd_state (vregs, fpsr, fpcr) */
++	unsigned long fp[];
++};
++
++#define EMPTY_UML_PT_REGS { }
++
++#define UPT_SYSCALL_NR(r) ((r)->syscall)
++#define UPT_FAULTINFO(r) (&(r)->faultinfo)
++#define UPT_IS_USER(r) ((r)->is_user)
++
++extern int arch_init_registers(int pid);
++
++#endif
+diff --git a/arch/arm64/um/shared/sysdep/ptrace_user.h b/arch/arm64/um/shared/sysdep/ptrace_user.h
+new file mode 100644
+index 000000000..53b297873
+--- /dev/null
++++ b/arch/arm64/um/shared/sysdep/ptrace_user.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __SYSDEP_ARM64_PTRACE_USER_H
++#define __SYSDEP_ARM64_PTRACE_USER_H
++
++#include <generated/user_constants.h>
++
++#define PT_OFFSET(r) ((r) * sizeof(long))
++
++/* Host-only slot: the number seccomp reported, never a guest register. */
++#define PT_SYSCALL_NR(regs) ((regs)[HOST_SYSCALLNO])
++#define PT_SYSCALL_NR_OFFSET PT_OFFSET(HOST_SYSCALLNO)
++#define PT_SYSCALL_RET_OFFSET PT_OFFSET(HOST_X0)
++
++#define REGS_IP_INDEX HOST_IP
++#define REGS_SP_INDEX HOST_SP
++
++/* arm64 has no PTRACE_GETREGS; only the seccomp backend is supported. */
++#ifndef PTRACE_GETREGS
++#define PTRACE_GETREGS 12
++#define PTRACE_SETREGS 13
++#endif
++#ifndef PTRACE_SYSEMU
++#define PTRACE_SYSEMU 31
++#endif
++#ifndef PTRACE_SYSEMU_SINGLESTEP
++#define PTRACE_SYSEMU_SINGLESTEP 32
++#endif
++
++#endif
+diff --git a/arch/arm64/um/shared/sysdep/stub-data.h b/arch/arm64/um/shared/sysdep/stub-data.h
+new file mode 100644
+index 000000000..0f83252b0
+--- /dev/null
++++ b/arch/arm64/um/shared/sysdep/stub-data.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __ARCH_STUB_DATA_H
++#define __ARCH_STUB_DATA_H
++
++struct stub_data_arch {
++	unsigned long tpidr_el0;
++};
++
++#endif
+diff --git a/arch/arm64/um/shared/sysdep/stub.h b/arch/arm64/um/shared/sysdep/stub.h
+new file mode 100644
+index 000000000..1645814ee
+--- /dev/null
++++ b/arch/arm64/um/shared/sysdep/stub.h
+@@ -0,0 +1,148 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * arm64 stub helpers.  This code runs inside every guest process (mapped at
++ * STUB_START), so it must use raw SVC calls and no FP/SIMD registers.
++ */
++#ifndef __SYSDEP_STUB_H
++#define __SYSDEP_STUB_H
++
++#include <asm/unistd.h>
++#include <sys/mman.h>
++#include <signal.h>
++#include <as-layout.h>
++#include <stub-data.h>
++#include <stddef.h>
++#include <generated/asm-offsets.h>
++
++#define STUB_MMAP_NR __NR_mmap
++#define MMAP_OFFSET(o) (o)
++
++#define __stub_svc(...)							\
++	__asm__ volatile ("svc #0" : "+r" (x0) : __VA_ARGS__ : "memory")
++
++static __always_inline long stub_syscall0(long sc)
++{
++	register long x8 __asm__("x8") = sc;
++	register long x0 __asm__("x0");
++
++	__stub_svc("r" (x8));
++	return x0;
++}
++
++static __always_inline long stub_syscall1(long sc, long a1)
++{
++	register long x8 __asm__("x8") = sc;
++	register long x0 __asm__("x0") = a1;
++
++	__stub_svc("r" (x8));
++	return x0;
++}
++
++static __always_inline long stub_syscall2(long sc, long a1, long a2)
++{
++	register long x8 __asm__("x8") = sc;
++	register long x0 __asm__("x0") = a1;
++	register long x1 __asm__("x1") = a2;
++
++	__stub_svc("r" (x8), "r" (x1));
++	return x0;
++}
++
++static __always_inline long stub_syscall3(long sc, long a1, long a2, long a3)
++{
++	register long x8 __asm__("x8") = sc;
++	register long x0 __asm__("x0") = a1;
++	register long x1 __asm__("x1") = a2;
++	register long x2 __asm__("x2") = a3;
++
++	__stub_svc("r" (x8), "r" (x1), "r" (x2));
++	return x0;
++}
++
++static __always_inline long stub_syscall4(long sc, long a1, long a2, long a3,
++					  long a4)
++{
++	register long x8 __asm__("x8") = sc;
++	register long x0 __asm__("x0") = a1;
++	register long x1 __asm__("x1") = a2;
++	register long x2 __asm__("x2") = a3;
++	register long x3 __asm__("x3") = a4;
++
++	__stub_svc("r" (x8), "r" (x1), "r" (x2), "r" (x3));
++	return x0;
++}
++
++static __always_inline long stub_syscall5(long sc, long a1, long a2, long a3,
++					  long a4, long a5)
++{
++	register long x8 __asm__("x8") = sc;
++	register long x0 __asm__("x0") = a1;
++	register long x1 __asm__("x1") = a2;
++	register long x2 __asm__("x2") = a3;
++	register long x3 __asm__("x3") = a4;
++	register long x4 __asm__("x4") = a5;
++
++	__stub_svc("r" (x8), "r" (x1), "r" (x2), "r" (x3), "r" (x4));
++	return x0;
++}
++
++static __always_inline long stub_syscall6(long sc, long a1, long a2, long a3,
++					  long a4, long a5, long a6)
++{
++	register long x8 __asm__("x8") = sc;
++	register long x0 __asm__("x0") = a1;
++	register long x1 __asm__("x1") = a2;
++	register long x2 __asm__("x2") = a3;
++	register long x3 __asm__("x3") = a4;
++	register long x4 __asm__("x4") = a5;
++	register long x5 __asm__("x5") = a6;
++
++	__stub_svc("r" (x8), "r" (x1), "r" (x2), "r" (x3), "r" (x4), "r" (x5));
++	return x0;
++}
++
++static __always_inline void trap_myself(void)
++{
++	__asm__ volatile ("brk #0");
++}
++
++/* The stub data starts on the page after the stub code page. */
++static __always_inline void *get_stub_data(void)
++{
++	unsigned long ret;
++
++	__asm__ volatile ("adr %0, ." : "=r" (ret));
++	ret &= ~(UM_KERN_PAGE_SIZE - 1);
++	return (void *)(ret + UM_KERN_PAGE_SIZE);
++}
++
++/* Move SP below the area the stub code/data will be mapped over, then go. */
++#define stub_start(fn)							\
++	__asm__ volatile (						\
++		"mov x16, %0\n"						\
++		"sub sp, sp, x16\n"					\
++		"bl %c1\n"						\
++		:: "i" (STUB_SIZE), "i" (&fn))
++
++/*
++ * TPIDR_EL0 is the guest's TLS pointer.  Userspace writes it directly with
++ * MSR (bionic's __set_tls), so the kernel only learns its value here.
++ */
++static __always_inline void
++stub_seccomp_save_state(struct stub_data_arch *arch)
++{
++	__asm__ volatile ("mrs %0, tpidr_el0" : "=r" (arch->tpidr_el0));
++}
++
++static __always_inline void
++stub_seccomp_restore_state(struct stub_data_arch *arch)
++{
++	__asm__ volatile ("msr tpidr_el0, %0" :: "r" (arch->tpidr_el0));
++}
++
++extern void stub_segv_handler(int, siginfo_t *, void *);
++extern void stub_syscall_handler(void);
++extern void stub_signal_interrupt(int, siginfo_t *, void *);
++extern void stub_signal_restorer(void);
++
++#endif
+diff --git a/arch/arm64/um/shared/sysdep/tls.h b/arch/arm64/um/shared/sysdep/tls.h
+new file mode 100644
+index 000000000..dc6c18035
+--- /dev/null
++++ b/arch/arm64/um/shared/sysdep/tls.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _SYSDEP_TLS_H
++#define _SYSDEP_TLS_H
++
++/* arm64 keeps TLS in TPIDR_EL0; there are no descriptor-table slots. */
++typedef struct um_dup_user_desc {
++	unsigned long base_addr;
++} user_desc_t;
++
++#endif
+diff --git a/arch/arm64/um/signal.c b/arch/arm64/um/signal.c
+new file mode 100644
+index 000000000..573dcfc35
+--- /dev/null
++++ b/arch/arm64/um/signal.c
+@@ -0,0 +1,216 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/binfmts.h>
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/mm.h>
++#include <linux/personality.h>
++#include <linux/sched.h>
++#include <linux/signal.h>
++#include <linux/string.h>
++#include <linux/syscalls.h>
++#include <linux/uaccess.h>
++#include <asm/elf.h>
++#include <asm/ptrace.h>
++#include <asm/sigcontext.h>
++#include <asm/ucontext.h>
++
++struct uml_arm64_rt_sigframe {
++	struct siginfo info;
++	struct ucontext uc;
++};
++
++/* As on native arm64, a frame record above the signal frame links the
++ * handler's frame chain to the interrupted context.
++ */
++struct uml_arm64_frame_record {
++	u64 fp;
++	u64 lr;
++};
++
++/*
++ * A handler without SA_RESTORER returns through this page (native arm64 uses
++ * the vDSO's __kernel_rt_sigreturn; bionic relies on it).  It sits in the
++ * last guest page below TASK_SIZE, above STACK_TOP.
++ */
++#define UML_SIGPAGE_ADDR (TASK_SIZE - PAGE_SIZE)
++#define UML_SIGRETURN_TRAMPOLINE (UML_SIGPAGE_ADDR + 4)
++
++static struct page *uml_sigpage;
++
++static int __init uml_sigpage_init(void)
++{
++	static const u32 code[] = {
++		0xd503201f,	/* nop (unwinders look one insn back) */
++		0xd2801168,	/* mov x8, #__NR_rt_sigreturn */
++		0xd4000001,	/* svc #0 */
++	};
++
++	BUILD_BUG_ON(__NR_rt_sigreturn != 139);
++	uml_sigpage = alloc_page(GFP_KERNEL | __GFP_ZERO);
++	if (!uml_sigpage)
++		return -ENOMEM;
++	memcpy(page_address(uml_sigpage), code, sizeof(code));
++	return 0;
++}
++subsys_initcall(uml_sigpage_init);
++
++int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
++{
++	static const struct vm_special_mapping sigpage = {
++		.name = "[sigpage]",
++		.pages = &uml_sigpage,
++	};
++	struct mm_struct *mm = current->mm;
++	struct vm_area_struct *vma;
++
++	if (!uml_sigpage)
++		return -ENOMEM;
++	if (mmap_write_lock_killable(mm))
++		return -EINTR;
++	vma = _install_special_mapping(mm, UML_SIGPAGE_ADDR, PAGE_SIZE,
++		VM_READ | VM_EXEC | VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC,
++		&sigpage);
++	mmap_write_unlock(mm);
++	return PTR_ERR_OR_ZERO(vma);
++}
++
++static int save_fpsimd_context(struct sigcontext __user *context,
++			       struct pt_regs *regs)
++{
++	const elf_fpregset_t *state = (const void *)regs->regs.fp;
++	struct fpsimd_context fpsimd = {
++		.head.magic = FPSIMD_MAGIC,
++		.head.size = sizeof(fpsimd),
++		.fpsr = state->fpsr,
++		.fpcr = state->fpcr,
++	};
++
++	memcpy(fpsimd.vregs, state->vregs, sizeof(fpsimd.vregs));
++	if (clear_user(context->__reserved, sizeof(context->__reserved)))
++		return 1;
++	return copy_to_user(context->__reserved, &fpsimd, sizeof(fpsimd));
++}
++
++static int restore_fpsimd_context(struct pt_regs *regs,
++				  struct sigcontext __user *context)
++{
++	elf_fpregset_t *state = (void *)regs->regs.fp;
++	struct fpsimd_context fpsimd;
++
++	if (copy_from_user(&fpsimd, context->__reserved, sizeof(fpsimd)))
++		return 1;
++	if (fpsimd.head.magic != FPSIMD_MAGIC ||
++	    fpsimd.head.size != sizeof(fpsimd))
++		return 1;
++	memcpy(state->vregs, fpsimd.vregs, sizeof(state->vregs));
++	state->fpsr = fpsimd.fpsr;
++	state->fpcr = fpsimd.fpcr;
++	return 0;
++}
++
++static int save_mcontext(struct sigcontext __user *context,
++			 struct pt_regs *regs)
++{
++	int error = 0;
++	int index;
++
++	error |= put_user(UPT_FAULTINFO(&regs->regs)->cr2,
++			  &context->fault_address);
++	for (index = 0; index < 31; index++)
++		error |= put_user(PT_REGS_X(regs, index),
++				  &context->regs[index]);
++	error |= put_user(PT_REGS_SP(regs), &context->sp);
++	error |= put_user(PT_REGS_IP(regs), &context->pc);
++	error |= put_user(PT_REGS_PSTATE(regs), &context->pstate);
++
++	if (!error)
++		error = save_fpsimd_context(context, regs);
++	return error;
++}
++
++static int restore_mcontext(struct pt_regs *regs,
++			    struct sigcontext __user *context)
++{
++	int error = 0;
++	int index;
++
++	for (index = 0; index < 31; index++)
++		error |= get_user(PT_REGS_X(regs, index),
++				  &context->regs[index]);
++	error |= get_user(PT_REGS_SP(regs), &context->sp);
++	error |= get_user(PT_REGS_IP(regs), &context->pc);
++	error |= get_user(PT_REGS_PSTATE(regs), &context->pstate);
++	if (!error && !uml_arm64_valid_user_pstate(&PT_REGS_PSTATE(regs)))
++		error = -EINVAL;
++	if (!error)
++		error = restore_fpsimd_context(regs, context);
++	PT_REGS_SYSCALL_NR(regs) = -1;
++	return error;
++}
++
++int setup_signal_stack_si(unsigned long stack_top, struct ksignal *ksig,
++			  struct pt_regs *regs, sigset_t *mask)
++{
++	struct uml_arm64_frame_record __user *record;
++	struct uml_arm64_rt_sigframe __user *frame;
++	unsigned long restorer;
++	int error = 0;
++
++	record = (void __user *)round_down(stack_top - sizeof(*record), 16);
++	frame = (void __user *)round_down((unsigned long)record - sizeof(*frame),
++					  16);
++	if (!access_ok(frame, (unsigned long)(record + 1) - (unsigned long)frame))
++		return 1;
++
++	error |= put_user(PT_REGS_FP(regs), &record->fp);
++	error |= put_user(PT_REGS_LR(regs), &record->lr);
++	error |= put_user(0, &frame->uc.uc_flags);
++	error |= put_user(NULL, &frame->uc.uc_link);
++	error |= __save_altstack(&frame->uc.uc_stack, PT_REGS_SP(regs));
++	error |= __copy_to_user(&frame->uc.uc_sigmask, mask, sizeof(*mask));
++	error |= save_mcontext(&frame->uc.uc_mcontext, regs);
++	if (ksig->ka.sa.sa_flags & SA_SIGINFO)
++		error |= copy_siginfo_to_user(&frame->info, &ksig->info);
++	if (error)
++		return error;
++
++	if (ksig->ka.sa.sa_flags & SA_RESTORER)
++		restorer = (unsigned long)ksig->ka.sa.sa_restorer;
++	else
++		restorer = UML_SIGRETURN_TRAMPOLINE;
++	PT_REGS_X(regs, 0) = ksig->sig;
++	PT_REGS_X(regs, 1) = (unsigned long)&frame->info;
++	PT_REGS_X(regs, 2) = (unsigned long)&frame->uc;
++	PT_REGS_FP(regs) = (unsigned long)&record->fp;
++	PT_REGS_LR(regs) = restorer;
++	PT_REGS_SP(regs) = (unsigned long)frame;
++	PT_REGS_IP(regs) = (unsigned long)ksig->ka.sa.sa_handler;
++	return 0;
++}
++
++SYSCALL_DEFINE0(rt_sigreturn)
++{
++	struct pt_regs *regs = current_pt_regs();
++	struct uml_arm64_rt_sigframe __user *frame;
++	sigset_t set;
++
++	if (PT_REGS_SP(regs) & 15)
++		goto bad_frame;
++	frame = (void __user *)PT_REGS_SP(regs);
++	if (!access_ok(frame, sizeof(*frame)))
++		goto bad_frame;
++	if (copy_from_user(&set, &frame->uc.uc_sigmask, sizeof(set)))
++		goto bad_frame;
++	set_current_blocked(&set);
++	if (restore_mcontext(regs, &frame->uc.uc_mcontext))
++		goto bad_frame;
++	if (restore_altstack(&frame->uc.uc_stack))
++		goto bad_frame;
++
++	return PT_REGS_SYSCALL_RET(regs);
++
++bad_frame:
++	force_sig(SIGSEGV);
++	return 0;
++}
+diff --git a/arch/arm64/um/stub_segv.c b/arch/arm64/um/stub_segv.c
+new file mode 100644
+index 000000000..37dee5f5a
+--- /dev/null
++++ b/arch/arm64/um/stub_segv.c
+@@ -0,0 +1,9 @@
++// SPDX-License-Identifier: GPL-2.0
++/* ptrace-mode SIGSEGV handler; arm64 only supports seccomp mode. */
++#include <sysdep/stub.h>
++
++void __attribute__ ((__section__ (".__syscall_stub")))
++stub_segv_handler(int sig, siginfo_t *info, void *p)
++{
++	trap_myself();
++}
+diff --git a/arch/arm64/um/subarch.c b/arch/arm64/um/subarch.c
+new file mode 100644
+index 000000000..8982857ba
+--- /dev/null
++++ b/arch/arm64/um/subarch.c
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/device.h>
++#include <linux/dma-map-ops.h>
++#include <linux/types.h>
++
++char *kernel_strrchr(const char *string, int character)
++{
++	const char *last = NULL;
++
++	do {
++		if (*string == (char)character)
++			last = string;
++	} while (*string++);
++
++	return (char *)last;
++}
++
++/*
++ * The no-DMA UML configuration does not compile kernel/dma/mapping.c, but
++ * arm64 still needs the page-protection hook.  When a transport selects UML's
++ * DMA emulation the generic DMA implementation owns this symbol instead.
++ */
++#ifdef CONFIG_NO_DMA
++pgprot_t dma_pgprot(struct device *dev, pgprot_t prot, unsigned long attrs)
++{
++	return prot;
++}
++#endif
+diff --git a/arch/arm64/um/syscall_table.c b/arch/arm64/um/syscall_table.c
+new file mode 100644
+index 000000000..a96d226dc
+--- /dev/null
++++ b/arch/arm64/um/syscall_table.c
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/cache.h>
++#include <linux/linkage.h>
++#include <linux/sys.h>
++#include <asm/syscall.h>
++#include <asm/unistd.h>
++
++extern asmlinkage long sys_ni_syscall(unsigned long, unsigned long,
++		unsigned long, unsigned long, unsigned long, unsigned long);
++
++#define __SYSCALL_WITH_COMPAT(number, native, compat) __SYSCALL(number, native)
++#define __SYSCALL(number, symbol) \
++	extern asmlinkage long symbol(unsigned long, unsigned long, \
++		unsigned long, unsigned long, unsigned long, unsigned long);
++#include <asm/syscall_table_64.h>
++#undef __SYSCALL
++
++#define __SYSCALL(number, symbol) [number] = symbol,
++const sys_call_ptr_t sys_call_table[__NR_syscalls] ____cacheline_aligned = {
++	[0 ... __NR_syscalls - 1] = sys_ni_syscall,
++#include <asm/syscall_table_64.h>
++};
++
++int syscall_table_size = sizeof(sys_call_table);
+diff --git a/arch/arm64/um/syscalls.c b/arch/arm64/um/syscalls.c
+new file mode 100644
+index 000000000..291b2bbca
+--- /dev/null
++++ b/arch/arm64/um/syscalls.c
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/mm.h>
++#include <linux/syscalls.h>
++
++SYSCALL_DEFINE6(mmap, unsigned long, addr, unsigned long, len,
++		unsigned long, prot, unsigned long, flags,
++		unsigned long, fd, unsigned long, off)
++{
++	if (off & ~PAGE_MASK)
++		return -EINVAL;
++
++	return ksys_mmap_pgoff(addr, len, prot, flags, fd, off >> PAGE_SHIFT);
++}
+diff --git a/arch/arm64/um/sysrq.c b/arch/arm64/um/sysrq.c
+new file mode 100644
+index 000000000..fa61ba0c6
+--- /dev/null
++++ b/arch/arm64/um/sysrq.c
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/sched.h>
++#include <asm/ptrace.h>
++
++void show_regs(struct pt_regs *regs)
++{
++	int index;
++
++	printk(KERN_INFO "PC: %016lx SP: %016lx PSTATE: %08lx\n",
++	       PT_REGS_IP(regs), PT_REGS_SP(regs), PT_REGS_PSTATE(regs));
++	for (index = 0; index < 31; index += 2)
++		printk(KERN_INFO "X%-2d: %016lx X%-2d: %016lx\n",
++		       index, PT_REGS_X(regs, index), index + 1,
++		       index + 1 < 31 ? PT_REGS_X(regs, index + 1) : 0UL);
++}
+diff --git a/arch/arm64/um/tls.c b/arch/arm64/um/tls.c
+new file mode 100644
+index 000000000..4e77e9979
+--- /dev/null
++++ b/arch/arm64/um/tls.c
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/sched.h>
++#include <sysdep/ptrace.h>
++
++void clear_flushed_tls(struct task_struct *task)
++{
++}
++
++/* CLONE_SETTLS: the new thread starts with this TPIDR_EL0. */
++int arch_set_tls(struct task_struct *task, unsigned long tls)
++{
++	task->thread.regs.regs.gp[HOST_TPIDR] = tls;
++	return 0;
++}
++
++void arch_switch_to(struct task_struct *task)
++{
++}
+diff --git a/arch/arm64/um/user-offsets.c b/arch/arm64/um/user-offsets.c
+new file mode 100644
+index 000000000..889ba22ae
+--- /dev/null
++++ b/arch/arm64/um/user-offsets.c
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <stdio.h>
++#include <stddef.h>
++#include <signal.h>
++#include <poll.h>
++#include <sys/mman.h>
++#include <sys/user.h>
++#include <linux/kbuild.h>
++#include <linux/audit.h>
++#include <asm/ptrace.h>
++
++#define DEFINE_LONGS(sym, val) \
++	COMMENT(#val " / sizeof(unsigned long)"); \
++	DEFINE(sym, val / sizeof(unsigned long))
++
++void foo(void);
++void foo(void)
++{
++	DEFINE(HOST_X0, 0);
++	DEFINE(HOST_FP, 29);
++	DEFINE(HOST_LR, 30);
++	DEFINE(HOST_SP, 31);
++	DEFINE(HOST_IP, 32);
++	DEFINE(HOST_PSTATE, 33);
++	DEFINE(HOST_ORIG_X0, 34);
++	DEFINE(HOST_SYSCALLNO, 35);
++	DEFINE(HOST_TPIDR, 36);
++	DEFINE(UM_FRAME_SIZE, 37 * sizeof(unsigned long));
++
++	DEFINE(UM_POLLIN, POLLIN);
++	DEFINE(UM_POLLPRI, POLLPRI);
++	DEFINE(UM_POLLOUT, POLLOUT);
++
++	DEFINE(UM_PROT_READ, PROT_READ);
++	DEFINE(UM_PROT_WRITE, PROT_WRITE);
++	DEFINE(UM_PROT_EXEC, PROT_EXEC);
++}
+diff --git a/arch/um/Makefile b/arch/um/Makefile
+index 721b652ff..aa4e1bfdc 100644
+--- a/arch/um/Makefile
++++ b/arch/um/Makefile
+@@ -114,6 +114,9 @@ archheaders:
+ 
+ archprepare:
+ 	$(Q)$(MAKE) $(build)=$(HOST_DIR)/um include/generated/user_constants.h
++ifeq ($(HEADER_ARCH),arm64)
++	$(Q)$(MAKE) $(build)=$(HOST_DIR)/tools kapi
++endif
+ 
+ LINK-$(CONFIG_LD_SCRIPT_STATIC) += -static
+ LINK-$(CONFIG_LD_SCRIPT_DYN) += -no-pie
+diff --git a/arch/um/configs/arm64_defconfig b/arch/um/configs/arm64_defconfig
+new file mode 100644
+index 000000000..67e579473
+--- /dev/null
++++ b/arch/um/configs/arm64_defconfig
+@@ -0,0 +1,36 @@
++CONFIG_STATIC_LINK=y
++CONFIG_MAGIC_SYSRQ=y
++CONFIG_SYSVIPC=y
++CONFIG_POSIX_MQUEUE=y
++CONFIG_NO_HZ=y
++CONFIG_HIGH_RES_TIMERS=y
++CONFIG_IKCONFIG=y
++CONFIG_IKCONFIG_PROC=y
++CONFIG_LOG_BUF_SHIFT=17
++CONFIG_PRINTK_TIME=y
++CONFIG_CGROUPS=y
++CONFIG_SECCOMP=y
++CONFIG_SECCOMP_FILTER=y
++# CONFIG_MODULES is not set
++CONFIG_SSL=y
++CONFIG_NULL_CHAN=y
++CONFIG_PORT_CHAN=y
++CONFIG_PTY_CHAN=y
++CONFIG_TTY_CHAN=y
++CONFIG_CON_CHAN="fd:0,fd:1"
++CONFIG_SSL_CHAN="pts"
++CONFIG_DEVTMPFS=y
++CONFIG_DEVTMPFS_MOUNT=y
++CONFIG_BLK_DEV_UBD=y
++CONFIG_BLK_DEV_INITRD=y
++CONFIG_UML_RANDOM=y
++CONFIG_NET=y
++CONFIG_UNIX=y
++CONFIG_INET=y
++CONFIG_EXT4_FS=y
++CONFIG_TMPFS=y
++CONFIG_TMPFS_POSIX_ACL=y
++CONFIG_NLS=y
++CONFIG_FRAME_WARN=2048
++CONFIG_DEBUG_KERNEL=y
++CONFIG_DEBUG_INFO_NONE=y
+diff --git a/arch/um/include/asm/cpufeature.h b/arch/um/include/asm/cpufeature.h
+index 4354f6984..2fe73324a 100644
+--- a/arch/um/include/asm/cpufeature.h
++++ b/arch/um/include/asm/cpufeature.h
+@@ -2,6 +2,28 @@
+ #ifndef _ASM_UM_CPUFEATURE_H
+ #define _ASM_UM_CPUFEATURE_H
+ 
++#ifdef CONFIG_UML_ARM64
++#ifndef __ASSEMBLER__
++
++#include <asm/processor.h>
++#include <linux/bitops.h>
++
++/* arm64 UML does not use x86 alternatives or static-key patching. */
++#define X86_FEATURE_FPU 0
++
++extern const char * const x86_cap_flags[NCAPINTS * 32];
++
++#define cpu_has(c, bit) \
++	test_bit((bit), (unsigned long *)((c)->x86_capability))
++#define this_cpu_has(bit) 0
++#define cpu_feature_enabled(bit) 0
++#define boot_cpu_has(bit) cpu_has(&boot_cpu_data, (bit))
++#define set_cpu_cap(c, bit) \
++	set_bit((bit), (unsigned long *)((c)->x86_capability))
++
++#endif /* !__ASSEMBLER__ */
++#else
++
+ #include <asm/processor.h>
+ 
+ #if defined(__KERNEL__) && !defined(__ASSEMBLER__)
+@@ -138,4 +160,5 @@ static __always_inline bool _static_cpu_has(u16 bit)
+ 					boot_cpu_data.x86_model
+ 
+ #endif /* defined(__KERNEL__) && !defined(__ASSEMBLER__) */
++#endif /* CONFIG_UML_ARM64 */
+ #endif /* _ASM_UM_CPUFEATURE_H */
+diff --git a/arch/um/include/asm/xor.h b/arch/um/include/asm/xor.h
+index 647fae200..147e8a285 100644
+--- a/arch/um/include/asm/xor.h
++++ b/arch/um/include/asm/xor.h
+@@ -2,6 +2,10 @@
+ #ifndef _ASM_UM_XOR_H
+ #define _ASM_UM_XOR_H
+ 
++#ifdef CONFIG_UML_ARM64
++#include <asm-generic/xor.h>
++#else
++
+ #ifdef CONFIG_64BIT
+ #undef CONFIG_X86_32
+ #define TT_CPU_INF_XOR_DEFAULT (AVX_SELECT(&xor_block_sse_pf64))
+@@ -21,4 +25,6 @@
+ 	(time_travel_mode == TT_MODE_INFCPU ? TT_CPU_INF_XOR_DEFAULT : x)
+ #endif
+ 
++#endif /* CONFIG_UML_ARM64 */
++
+ #endif
+diff --git a/arch/um/include/shared/as-layout.h b/arch/um/include/shared/as-layout.h
+index 7c7e17bce..e1e0d94f7 100644
+--- a/arch/um/include/shared/as-layout.h
++++ b/arch/um/include/shared/as-layout.h
+@@ -23,7 +23,12 @@
+ #define STUB_START stub_start
+ #define STUB_CODE STUB_START
+ #define STUB_DATA (STUB_CODE + UM_KERN_PAGE_SIZE)
++#ifdef CONFIG_UML_ARM64
++/* arm64 signal frames are ~4.6 KiB and MINSIGSTKSZ is 5 KiB. */
++#define STUB_DATA_PAGES 4
++#else
+ #define STUB_DATA_PAGES 2
++#endif
+ #define STUB_SIZE ((1 + STUB_DATA_PAGES) * UM_KERN_PAGE_SIZE)
+ #define STUB_END (STUB_START + STUB_SIZE)
+ 
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index b35cc8ce3..3ca6c2ac5 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -184,6 +184,7 @@ void *os_mremap_rw_shared(void *old_addr, size_t old_size, size_t new_size);
+ 
+ /* start_up.c */
+ extern void os_early_checks(void);
++extern unsigned long os_host_hwcap(int which);
+ extern void os_check_bugs(void);
+ extern void check_host_supports_tls(int *supports_tls, int *tls_min);
+ extern void get_host_cpu_features(
+diff --git a/arch/um/include/shared/skas/stub-data.h b/arch/um/include/shared/skas/stub-data.h
+index 1230a325d..2f8a6ac53 100644
+--- a/arch/um/include/shared/skas/stub-data.h
++++ b/arch/um/include/shared/skas/stub-data.h
+@@ -79,7 +79,7 @@ struct stub_data {
+ 	struct stub_data_arch arch_data;
+ 
+ 	/* Stack for our signal handlers and for calling into . */
+-	unsigned char sigstack[UM_KERN_PAGE_SIZE] __aligned(UM_KERN_PAGE_SIZE);
++	unsigned char sigstack[(STUB_DATA_PAGES - 1) * UM_KERN_PAGE_SIZE] __aligned(UM_KERN_PAGE_SIZE);
+ };
+ 
+ #endif
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index b8f4e9281..af560e79a 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -17,8 +17,10 @@ always-$(KBUILD_BUILTIN) := vmlinux.lds
+ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	physmem.o process.o ptrace.o reboot.o sigio.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+-	um_arch.o umid.o kmsg_dump.o capflags.o skas/
++	um_arch.o umid.o kmsg_dump.o skas/
+ obj-y += load_file.o
++obj-$(CONFIG_UML_X86) += capflags.o
++obj-$(CONFIG_UML_ARM64) += capflags_arm64.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+diff --git a/arch/um/kernel/capflags_arm64.c b/arch/um/kernel/capflags_arm64.c
+new file mode 100644
+index 000000000..ce33a9de3
+--- /dev/null
++++ b/arch/um/kernel/capflags_arm64.c
+@@ -0,0 +1,5 @@
++// SPDX-License-Identifier: GPL-2.0
++/* arm64 UML has no x86 capability bitmap; keep /proc/cpuinfo code happy. */
++#include <asm/cpufeature.h>
++
++const char * const x86_cap_flags[NCAPINTS * 32] = { };
+diff --git a/arch/um/kernel/skas/Makefile b/arch/um/kernel/skas/Makefile
+index 3384be426..874404a54 100644
+--- a/arch/um/kernel/skas/Makefile
++++ b/arch/um/kernel/skas/Makefile
+@@ -37,7 +37,9 @@ targets += stub_exe.dbg stub_exe $(stub_exe_objs-y)
+ # GCC hardened also auto-enables -fpic, but we need %ebx so it can't work ->
+ # disable it
+ 
+-CFLAGS_stub.o := $(CFLAGS_NO_HARDENING)
++CFLAGS_stub.o := $(CFLAGS_NO_HARDENING) -ffreestanding \
++	$(call cc-option, -fno-tree-loop-distribute-patterns) \
++	$(call cc-option, -ftrivial-auto-var-init=uninitialized)
+ CFLAGS_stub_exe.o := $(CFLAGS_NO_HARDENING)
+ 
+ # Clang will call memset() from __builtin_alloca() when stack variable
+diff --git a/arch/um/kernel/skas/stub.c b/arch/um/kernel/skas/stub.c
+index 67cab46a6..44688383e 100644
+--- a/arch/um/kernel/skas/stub.c
++++ b/arch/um/kernel/skas/stub.c
+@@ -94,30 +94,42 @@ stub_signal_interrupt(int sig, siginfo_t *info, void *p)
+ {
+ 	struct stub_data *d = get_stub_data();
+ 	char rcv_data;
++	/*
++	 * Not zero-initialised on purpose: recvmsg() fills it, and an
++	 * initialiser makes some compilers (arm64 GCC) emit a memset() call,
++	 * which does not exist inside the guest process.
++	 */
+ 	union {
+ 		char data[CMSG_SPACE(sizeof(int) * STUB_MAX_FDS)];
+ 		struct cmsghdr align;
+-	} ctrl = {};
++	} ctrl;
+ 	struct iovec iov = {
+ 		.iov_base = &rcv_data,
+ 		.iov_len = 1,
+ 	};
+-	struct msghdr msghdr = {
+-		.msg_iov = &iov,
+-		.msg_iovlen = 1,
+-		.msg_control = &ctrl,
+-		.msg_controllen = sizeof(ctrl),
+-	};
++	/* Assigned field by field: an initialiser may become a memset() call. */
++	struct msghdr msghdr;
+ 	ucontext_t *uc = p;
+ 	struct cmsghdr *fd_msg;
+ 	int *fd_map;
+ 	int num_fds;
+ 	long res;
+ 
++	/* Save arch state that is not part of the mcontext */
++	stub_seccomp_save_state(&d->arch_data);
++
+ 	d->signal = sig;
+ 	d->si_offset = (unsigned long)info - (unsigned long)&d->sigstack[0];
+ 	d->mctx_offset = (unsigned long)&uc->uc_mcontext - (unsigned long)&d->sigstack[0];
+ 
++	msghdr.msg_name = NULL;
++	msghdr.msg_namelen = 0;
++	msghdr.msg_iov = &iov;
++	msghdr.msg_iovlen = 1;
++	msghdr.msg_control = &ctrl;
++	msghdr.msg_controllen = sizeof(ctrl);
++	msghdr.msg_flags = 0;
++
+ restart_wait:
+ 	d->futex = FUTEX_IN_KERN;
+ 	do {
+diff --git a/arch/um/kernel/skas/stub_exe.c b/arch/um/kernel/skas/stub_exe.c
+index cbafaa684..79fde4f9b 100644
+--- a/arch/um/kernel/skas/stub_exe.c
++++ b/arch/um/kernel/skas/stub_exe.c
+@@ -179,9 +179,13 @@ noinline static void real_init(void)
+ #ifdef __i386__
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_set_thread_area,
+ 				 2, 0),
+-#else
++#elif defined(__x86_64__)
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_arch_prctl,
+ 				 2, 0),
++#else
++			/* no arch-specific stub syscall; keep the jump layout */
++			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigreturn,
++				 2, 0),
+ #endif
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigreturn,
+ 				 1, 0),
+diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+index ed2f67848..c7444b065 100644
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -28,6 +28,7 @@
+ #include <as-layout.h>
+ #include <arch.h>
+ #include <init.h>
++#include <skas.h>
+ #include <kern.h>
+ #include <kern_util.h>
+ #include <mem_user.h>
+@@ -338,7 +339,15 @@ int __init linux_main(int argc, char **argv, char **envp)
+ 	 * TASK_SIZE needs to be PGDIR_SIZE aligned or else exit_mmap craps
+ 	 * out
+ 	 */
++#ifdef CONFIG_UML_ARM64
++	/*
++	 * A 39-bit host (Android phones) has 512 GiB of user space, exactly
++	 * one 4-level PGDIR; aligning down to it would leave nothing.
++	 */
++	task_size = task_size & PUD_MASK;
++#else
+ 	task_size = task_size & PGDIR_MASK;
++#endif
+ 
+ 	/* OS sanity checks that need to happen before the kernel runs */
+ 	os_early_checks();
+diff --git a/arch/um/os-Linux/main.c b/arch/um/os-Linux/main.c
+index 3c63ce19e..fd78c4f4f 100644
+--- a/arch/um/os-Linux/main.c
++++ b/arch/um/os-Linux/main.c
+@@ -12,6 +12,7 @@
+ #include <string.h>
+ #include <sys/resource.h>
+ #include <sys/personality.h>
++#include <ucontext.h>
+ #include <as-layout.h>
+ #include <init.h>
+ #include <kern_util.h>
+@@ -102,6 +103,39 @@ static void __init setup_env_path(void)
+ 	}
+ }
+ 
++/*
++ * Android's app seccomp policy answers a disallowed syscall with SIGSYS.
++ * Treat it as "not supported" (-ENOSYS) and say which call it was, so an
++ * optional libc feature cannot take the whole VM down.  Guest syscalls never
++ * get here: they happen in stub processes with their own SIGSYS handler.
++ */
++static void host_sigsys(int sig, siginfo_t *si, void *ctx)
++{
++	static const char msg[] = "host: Android blocked syscall ";
++	char num[16];
++	int n = si->si_syscall, i = sizeof(num);
++	ucontext_t *uc = ctx;
++
++	do { num[--i] = '0' + n % 10; n /= 10; } while (n && i > 1);
++	if (write(2, msg, sizeof(msg) - 1) < 0 ||
++	    write(2, num + i, sizeof(num) - i) < 0 || write(2, "\n", 1) < 0) {}
++#ifdef __aarch64__
++	uc->uc_mcontext.regs[0] = -ENOSYS;
++#else
++	(void)uc;
++#endif
++}
++
++static void __init install_host_sigsys(void)
++{
++	struct sigaction sa;
++
++	memset(&sa, 0, sizeof(sa));
++	sa.sa_sigaction = host_sigsys;
++	sa.sa_flags = SA_SIGINFO | SA_RESTART;
++	sigaction(SIGSYS, &sa, NULL);
++}
++
+ int __init main(int argc, char **argv, char **envp)
+ {
+ 	char **new_argv;
+@@ -124,6 +158,7 @@ int __init main(int argc, char **argv, char **envp)
+ 
+ 	set_stklim();
+ 
++	install_host_sigsys();
+ 	setup_env_path();
+ 
+ 	setsid();
+diff --git a/arch/um/os-Linux/mem.c b/arch/um/os-Linux/mem.c
+index 72f302f4d..9568edb7e 100644
+--- a/arch/um/os-Linux/mem.c
++++ b/arch/um/os-Linux/mem.c
+@@ -185,6 +185,17 @@ static int __init create_tmp_file(unsigned long long len)
+ 	int fd, err;
+ 	char zero;
+ 
++	/*
++	 * Prefer an anonymous memfd: Android forbids executable mappings of
++	 * files in app storage but allows them for memfds.
++	 */
++	fd = memfd_create("uml-physmem", MFD_CLOEXEC);
++	if (fd >= 0) {
++		if (ftruncate(fd, len) == 0)
++			return fd;
++		close(fd);
++	}
++
+ 	fd = make_tempfile(TEMPNAME_TEMPLATE);
+ 	if (fd < 0)
+ 		exit(1);
+diff --git a/arch/um/os-Linux/process.c b/arch/um/os-Linux/process.c
+index 00b49e90d..b1e2ba9ac 100644
+--- a/arch/um/os-Linux/process.c
++++ b/arch/um/os-Linux/process.c
+@@ -68,9 +68,17 @@ void os_kill_ptraced_process(int pid, int reap_child)
+ pid_t os_reap_child(void)
+ {
+ 	int status;
++	pid_t pid;
+ 
+ 	/* Try to reap a child */
+-	return waitpid(-1, &status, WNOHANG);
++	pid = waitpid(-1, &status, WNOHANG);
++	if (pid > 0 && WIFSIGNALED(status))
++		printk(UM_KERN_ERR "host child %d killed by signal %d\n",
++		       pid, WTERMSIG(status));
++	else if (pid > 0 && WIFEXITED(status) && WEXITSTATUS(status))
++		printk(UM_KERN_ERR "host child %d exited with status %d\n",
++		       pid, WEXITSTATUS(status));
++	return pid;
+ }
+ 
+ /* Don't use the glibc version, which caches the result in TLS. It misses some
+diff --git a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
+index 0bc10cd4c..6f0047fdb 100644
+--- a/arch/um/os-Linux/skas/process.c
++++ b/arch/um/os-Linux/skas/process.c
+@@ -278,6 +278,7 @@ static void handle_trap(struct uml_pt_regs *regs)
+ extern char __syscall_stub_start[];
+ 
+ static int stub_exe_fd;
++static char *stub_exe_path;
+ 
+ struct tramp_data {
+ 	struct stub_data *stub_data;
+@@ -350,9 +351,17 @@ static int userspace_tramp(void *data)
+ 	if (ret != sizeof(init_data))
+ 		exit(4);
+ 
+-	/* Raw execveat for compatibility with older libc versions */
+-	syscall(__NR_execveat, stub_exe_fd, (unsigned long)"",
+-		(unsigned long)argv, NULL, AT_EMPTY_PATH);
++	/*
++	 * With a stub file on disk use plain execve(): Android's app seccomp
++	 * policy is not guaranteed to allow execveat().
++	 */
++	if (stub_exe_path && *stub_exe_path)
++		syscall(__NR_execve, (unsigned long)stub_exe_path,
++			(unsigned long)argv, NULL);
++	else
++		/* Raw execveat for compatibility with older libc versions */
++		syscall(__NR_execveat, stub_exe_fd, (unsigned long)"",
++			(unsigned long)argv, NULL, AT_EMPTY_PATH);
+ 
+ 	exit(5);
+ }
+@@ -368,11 +377,34 @@ extern char *tempdir;
+ #define MFD_EXEC 0x0010U
+ #endif
+ 
++
++static int uml_stub_exe_setup(char *line, int *add)
++{
++	*add = 0;
++	stub_exe_path = line;
++	return 0;
++}
++__uml_setup("stub_exe=", uml_stub_exe_setup,
++"stub_exe=<path>\n"
++"    Run guest processes from this prebuilt stub executable instead of an\n"
++"    executable memfd (which Android does not allow).\n\n");
++
+ static int __init init_stub_exe_fd(void)
+ {
+ 	size_t written = 0;
+ 	char *tmpfile = NULL;
+ 
++	if (!stub_exe_path)
++		stub_exe_path = getenv("UML_STUB_EXE");
++	if (stub_exe_path && *stub_exe_path) {
++		stub_exe_fd = open(stub_exe_path, O_RDONLY | O_CLOEXEC);
++		if (stub_exe_fd < 0)
++			panic("Could not open stub executable %s: %d",
++			      stub_exe_path, -errno);
++		printk(UM_KERN_INFO "Using stub executable %s\n", stub_exe_path);
++		return 0;
++	}
++
+ 	stub_exe_fd = memfd_create("uml-userspace",
+ 				   MFD_EXEC | MFD_CLOEXEC | MFD_ALLOW_SEALING);
+ 
+diff --git a/arch/um/os-Linux/start_up.c b/arch/um/os-Linux/start_up.c
+index a827c2e01..c01e838dc 100644
+--- a/arch/um/os-Linux/start_up.c
++++ b/arch/um/os-Linux/start_up.c
+@@ -18,7 +18,9 @@
+ #include <sys/wait.h>
+ #include <sys/time.h>
+ #include <sys/resource.h>
++#ifdef __x86_64__
+ #include <asm/ldt.h>
++#endif
+ #include <asm/unistd.h>
+ #include <init.h>
+ #include <os.h>
+diff --git a/arch/x86/um/shared/sysdep/stub_32.h b/arch/x86/um/shared/sysdep/stub_32.h
+index 9dc2efaf5..6e0ac8e9d 100644
+--- a/arch/x86/um/shared/sysdep/stub_32.h
++++ b/arch/x86/um/shared/sysdep/stub_32.h
+@@ -132,6 +132,11 @@ static __always_inline void *get_stub_data(void)
+ 		:: "i" (STUB_SIZE),					\
+ 		   "i" (&fn))
+ 
++static __always_inline void
++stub_seccomp_save_state(struct stub_data_arch *arch)
++{
++}
++
+ static __always_inline void
+ stub_seccomp_restore_state(struct stub_data_arch *arch)
+ {
+diff --git a/arch/x86/um/shared/sysdep/stub_64.h b/arch/x86/um/shared/sysdep/stub_64.h
+index 9fd56954e..a550d1eb9 100644
+--- a/arch/x86/um/shared/sysdep/stub_64.h
++++ b/arch/x86/um/shared/sysdep/stub_64.h
+@@ -136,6 +136,11 @@ static __always_inline void *get_stub_data(void)
+ 		:: "i" (STUB_SIZE),					\
+ 		   "i" (&fn))
+ 
++static __always_inline void
++stub_seccomp_save_state(struct stub_data_arch *arch)
++{
++}
++
+ static __always_inline void
+ stub_seccomp_restore_state(struct stub_data_arch *arch)
+ {
