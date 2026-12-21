@@ -98,6 +98,7 @@ static struct gpu_state {
 	bool virgl;
 	bool quit;
 	unsigned long frames;
+	unsigned long scanout_changes;
 } G;
 
 static int allow_3d = 1;
@@ -364,7 +365,7 @@ static uint32_t cmd_set_scanout(struct virtio_gpu_set_scanout *c)
 		return VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID;
 	if (c->resource_id && !res_get(c->resource_id))
 		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
-	if (G.scanout_res != c->resource_id)
+	if (G.scanout_res != c->resource_id && ++G.scanout_changes <= 8)
 		logf_("scanout 0 -> resource %u (%ux%u)", c->resource_id,
 		      c->r.width, c->r.height);
 	G.scanout_res = c->resource_id;
@@ -1155,7 +1156,7 @@ static bool virgl_cmd(struct virtio_gpu_ctrl_hdr *hdr, size_t len, void *resp,
 			*type = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
 			return true;
 		}
-		if (G.scanout_res != c->resource_id)
+		if (G.scanout_res != c->resource_id && ++G.scanout_changes <= 8)
 			logf_("scanout 0 -> blob %u (%ux%u fmt %u stride %u)", c->resource_id,
 			      c->width, c->height, c->format, c->strides[0]);
 		G.scanout_res = c->resource_id;
