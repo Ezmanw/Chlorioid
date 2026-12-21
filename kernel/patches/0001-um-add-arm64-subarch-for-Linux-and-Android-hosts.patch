@@ -2249,10 +2249,10 @@ index 721b652ff..aa4e1bfdc 100644
  LINK-$(CONFIG_LD_SCRIPT_DYN) += -no-pie
 diff --git a/arch/um/configs/arm64_defconfig b/arch/um/configs/arm64_defconfig
 new file mode 100644
-index 000000000..67e579473
+index 000000000..0262ca858
 --- /dev/null
 +++ b/arch/um/configs/arm64_defconfig
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,37 @@
 +CONFIG_STATIC_LINK=y
 +CONFIG_MAGIC_SYSRQ=y
 +CONFIG_SYSVIPC=y
@@ -2289,6 +2289,7 @@ index 000000000..67e579473
 +CONFIG_FRAME_WARN=2048
 +CONFIG_DEBUG_KERNEL=y
 +CONFIG_DEBUG_INFO_NONE=y
++CONFIG_EARLY_PRINTK=y
 diff --git a/arch/um/include/asm/cpufeature.h b/arch/um/include/asm/cpufeature.h
 index 4354f6984..2fe73324a 100644
 --- a/arch/um/include/asm/cpufeature.h

@@ -50,6 +50,9 @@ int main(void) {
     argv[n] = NULL;
     printf("[rig] starting UML:"); for (int i = 0; i < n; i++) printf(" %s", argv[i]); printf("\n"); fflush(stdout);
     int android = strstr(cmd, "android=") != NULL; int trap = strstr(cmd, "android=trap") != NULL;
+    int usepipe = strstr(cmd, "pipe=1") != NULL;
+    int inp[2], outp[2];
+    if (usepipe) { pipe(inp); pipe(outp); }
     pid_t p = fork();
     if (p == 0 && android) {
         setgid(10000); setuid(10000);
@@ -72,9 +75,15 @@ int main(void) {
     }
     if (p == 0) {
         setgid(10000); setuid(10000);
+        if (usepipe) { dup2(inp[0], 0); dup2(outp[1], 1); dup2(outp[1], 2); close(inp[1]); close(outp[0]); }
         char *envp[] = {"TMPDIR=/tmp", "HOME=/tmp", NULL};
         execve("/linux", argv, envp);
         perror("exec /linux"); _exit(127);
+    }
+    if (usepipe) {
+        close(inp[0]); close(outp[1]);
+        char b[4096]; ssize_t n;
+        while ((n = read(outp[0], b, sizeof b)) > 0) write(1, b, n);
     }
     int st; waitpid(p, &st, 0);
     printf("[rig] UML exited: %s %d\n", WIFEXITED(st) ? "status" : "signal", WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st));
