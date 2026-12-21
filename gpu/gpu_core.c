@@ -440,8 +440,82 @@ static void fill_display_info(struct virtio_gpu_resp_display_info *d)
 static EGLDisplay egl_dpy = EGL_NO_DISPLAY;
 static EGLConfig egl_cfg;
 static EGLContext egl_root = EGL_NO_CONTEXT;
+static bool egl_desktop;	/* Mesa Zink: desktop OpenGL; else Android GLES */
+static char gpu_dir[256];	/* directory of the socket, for Mesa's caches */
 
-static bool egl_init(void)
+/* The EGL in use: Mesa's (libEGL_sodioid.so, Zink over the phone's Vulkan
+ * driver, desktop OpenGL 4.6, as Kernarium runs vrend) or Android's own. */
+static struct {
+	EGLDisplay (*GetPlatformDisplay)(EGLenum, void *, const EGLAttrib *);
+	EGLBoolean (*Initialize)(EGLDisplay, EGLint *, EGLint *);
+	EGLBoolean (*ChooseConfig)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *);
+	EGLBoolean (*BindAPI)(EGLenum);
+	EGLContext (*CreateContext)(EGLDisplay, EGLConfig, EGLContext, const EGLint *);
+	EGLBoolean (*DestroyContext)(EGLDisplay, EGLContext);
+	EGLBoolean (*MakeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
+	const char *(*QueryString)(EGLDisplay, EGLint);
+	EGLint (*GetError)(void);
+} E;
+
+#include <dlfcn.h>
+
+static bool egl_init_mesa(void)
+{
+	static const EGLint cfg_attr[] = {
+		EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+		EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+		EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+		EGL_NONE,
+	};
+	static const EGLint ctx_attr[] = {
+		EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 3,
+		EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE,
+	};
+	char cache[300];
+	EGLint n = 0;
+	void *h;
+
+	if (getenv("SODIOID_GPU_GLES"))
+		return false;
+	setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1);
+	if (gpu_dir[0]) {
+		snprintf(cache, sizeof(cache), "%s/mesa-cache", gpu_dir);
+		setenv("MESA_SHADER_CACHE_DIR", cache, 0);
+		setenv("XDG_CACHE_HOME", gpu_dir, 0);
+	}
+	h = dlopen("libEGL_sodioid.so", RTLD_NOW | RTLD_LOCAL);
+	if (!h) {
+		logf_("Mesa EGL not loaded (%s)", dlerror());
+		return false;
+	}
+#define L(f) if (!(*(void **)&E.f = dlsym(h, "egl" #f))) { logf_("Mesa EGL lacks egl" #f); return false; }
+	L(GetPlatformDisplay) L(Initialize) L(ChooseConfig) L(BindAPI) L(CreateContext)
+	L(DestroyContext) L(MakeCurrent) L(QueryString) L(GetError)
+#undef L
+	egl_dpy = E.GetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+	if (egl_dpy == EGL_NO_DISPLAY || !E.Initialize(egl_dpy, NULL, NULL)) {
+		logf_("Mesa surfaceless EGL failed (%#x)", E.GetError());
+		return false;
+	}
+	E.BindAPI(EGL_OPENGL_API);
+	if (!E.ChooseConfig(egl_dpy, cfg_attr, &egl_cfg, 1, &n) || n < 1) {
+		logf_("Mesa EGL has no desktop GL config (%#x)", E.GetError());
+		return false;
+	}
+	egl_root = E.CreateContext(egl_dpy, egl_cfg, EGL_NO_CONTEXT, ctx_attr);
+	if (egl_root == EGL_NO_CONTEXT) {
+		logf_("Mesa EGL could not create a GL 4.3 core context (%#x)", E.GetError());
+		return false;
+	}
+	if (!E.MakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_root))
+		return false;
+	/* libepoxy (inside virglrenderer) must resolve GL from the same EGL */
+	setenv("EPOXY_EGL_LIB", "libEGL_sodioid.so", 1);
+	egl_desktop = true;
+	return true;
+}
+
+static bool egl_init_android(void)
 {
 	static const EGLint cfg_attr[] = {
 		EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
@@ -454,6 +528,15 @@ static bool egl_init(void)
 	};
 	EGLint n = 0;
 
+	E.GetPlatformDisplay = eglGetPlatformDisplay;
+	E.Initialize = eglInitialize;
+	E.ChooseConfig = eglChooseConfig;
+	E.BindAPI = eglBindAPI;
+	E.CreateContext = eglCreateContext;
+	E.DestroyContext = eglDestroyContext;
+	E.MakeCurrent = eglMakeCurrent;
+	E.QueryString = eglQueryString;
+	E.GetError = eglGetError;
 	egl_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
 	if (egl_dpy == EGL_NO_DISPLAY || !eglInitialize(egl_dpy, NULL, NULL))
 		return false;
@@ -463,7 +546,14 @@ static bool egl_init(void)
 	egl_root = eglCreateContext(egl_dpy, egl_cfg, EGL_NO_CONTEXT, ctx_attr);
 	if (egl_root == EGL_NO_CONTEXT)
 		return false;
+	unsetenv("EPOXY_EGL_LIB");
+	egl_desktop = false;
 	return eglMakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_root);
+}
+
+static bool egl_init(void)
+{
+	return egl_init_mesa() || egl_init_android();
 }
 
 static virgl_renderer_gl_context cb_create_gl_context(void *cookie, int scanout,
@@ -471,22 +561,25 @@ static virgl_renderer_gl_context cb_create_gl_context(void *cookie, int scanout,
 {
 	EGLint attr[] = {
 		EGL_CONTEXT_MAJOR_VERSION, p->major_ver,
-		EGL_CONTEXT_MINOR_VERSION, p->minor_ver, EGL_NONE,
+		EGL_CONTEXT_MINOR_VERSION, p->minor_ver,
+		egl_desktop ? EGL_CONTEXT_OPENGL_PROFILE_MASK : EGL_NONE,
+		EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE,
 	};
-	EGLContext c = eglCreateContext(egl_dpy, egl_cfg,
-					p->shared ? egl_root : EGL_NO_CONTEXT, attr);
+	EGLContext c;
 
+	E.BindAPI(egl_desktop ? EGL_OPENGL_API : EGL_OPENGL_ES_API);
+	c = E.CreateContext(egl_dpy, egl_cfg, p->shared ? egl_root : EGL_NO_CONTEXT, attr);
 	return c == EGL_NO_CONTEXT ? NULL : (virgl_renderer_gl_context)c;
 }
 
 static void cb_destroy_gl_context(void *cookie, virgl_renderer_gl_context c)
 {
-	eglDestroyContext(egl_dpy, (EGLContext)c);
+	E.DestroyContext(egl_dpy, (EGLContext)c);
 }
 
 static int cb_make_current(void *cookie, int scanout, virgl_renderer_gl_context c)
 {
-	return eglMakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, (EGLContext)c) ? 0 : -1;
+	return E.MakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, (EGLContext)c) ? 0 : -1;
 }
 
 static void *cb_get_egl_display(void *cookie)
@@ -538,13 +631,20 @@ static void virgl_log(enum virgl_log_level_flags level, const char *message, voi
 	char line[400];
 	size_t n = strlen(message);
 
-	snprintf(line, sizeof(line), "virgl: %.*s", (int)(n && message[n - 1] == '\n' ? n - 1 : n), message);
+	static unsigned long total;
+
+	/* The renderer can report an error per draw; after the first 200
+	 * messages only every 1000th gets through, so the log stays readable. */
+	if (++total > 200 && total % 1000)
+		return;
+	snprintf(line, sizeof(line), "virgl%s: %.*s", total > 200 ? " (rate-limited)" : "",
+		 (int)(n && message[n - 1] == '\n' ? n - 1 : n), message);
 	logf_("%s", line);
 }
 
 static bool virgl_start(void)
 {
-	int flags = VIRGL_RENDERER_USE_GLES | VIRGL_RENDERER_USE_EXTERNAL_BLOB |
+	int flags = VIRGL_RENDERER_USE_EXTERNAL_BLOB |
 		    VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER;
 	int r;
 
@@ -553,6 +653,8 @@ static bool virgl_start(void)
 		logf_("EGL init failed (%#x): 3D disabled", eglGetError());
 		return false;
 	}
+	if (!egl_desktop)
+		flags |= VIRGL_RENDERER_USE_GLES;
 	r = virgl_renderer_init(&G, flags, &virgl_cbs);
 	if (r) {
 		logf_("virglrenderer with Venus failed (%d); trying without Venus", r);
@@ -563,8 +665,9 @@ static bool virgl_start(void)
 		logf_("virglrenderer init failed (%d): 3D disabled", r);
 		return false;
 	}
-	logf_("3D: virglrenderer up (GLES %s, Venus %s)",
-	      (const char *)eglQueryString(egl_dpy, EGL_VERSION),
+	logf_("3D: virglrenderer up (%s, EGL %s, Venus %s)",
+	      egl_desktop ? "desktop GL via Mesa Zink" : "Android GLES",
+	      E.QueryString(egl_dpy, EGL_VERSION),
 	      flags & VIRGL_RENDERER_VENUS ? "on" : "off");
 	return true;
 }
@@ -1118,6 +1221,12 @@ int gpu_listen(const char *path)
 {
 	struct sockaddr_un sa = { .sun_family = AF_UNIX };
 	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#ifdef SODIOID_VIRGL
+	const char *slash = strrchr(path, '/');
+
+	if (slash && (size_t)(slash - path) < sizeof(gpu_dir))
+		snprintf(gpu_dir, sizeof(gpu_dir), "%.*s", (int)(slash - path), path);
+#endif
 
 	if (fd < 0)
 		return -errno;
