@@ -33,6 +33,6 @@ export PKG_CONFIG_LIBDIR=$OUT/lib/pkgconfig
 (cd "$W/libepoxy" && meson setup --reconfigure b --cross-file ../cross.ini -Dglx=no -Dx11=false -Degl=yes \
    -Dtests=false -Ddocs=false --prefix="$OUT" --default-library=static >/dev/null && ninja -C b install >/dev/null)
 (cd "$W/virglrenderer" && meson setup --reconfigure b --cross-file ../cross.ini -Dvrend=true -Dvenus=true \
-   -Dvulkan-dload=true -Dplatforms=egl -Dtests=false -Drender-server-mode=thread -Dbuildtype=release \
+   -Dvulkan-dload=true -Dplatforms=egl -Dtests=false -Drender-server-mode=thread -Dcheck-gl-errors=false -Dbuildtype=release \
    -Ddefault_library=static --prefix="$OUT" >/dev/null && ninja -C b install >/dev/null)
 echo "virglrenderer + libepoxy in $OUT"

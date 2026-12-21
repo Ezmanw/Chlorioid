@@ -2387,10 +2387,10 @@ index 721b652ff..aa4e1bfdc 100644
  LINK-$(CONFIG_LD_SCRIPT_DYN) += -no-pie
 diff --git a/arch/um/configs/arm64_android_defconfig b/arch/um/configs/arm64_android_defconfig
 new file mode 100644
-index 000000000..8fe0d7f6d
+index 000000000..7b3ec46c9
 --- /dev/null
 +++ b/arch/um/configs/arm64_android_defconfig
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,543 @@
 +# --- Kernarium shared UML base policy (Darwin-specific options removed) ---
 +CONFIG_BINFMT_ELF=y
 +CONFIG_BINFMT_MISC=y
@@ -2926,6 +2926,14 @@ index 000000000..8fe0d7f6d
 +# CONFIG_VT is not set
 +CONFIG_STDERR_CONSOLE=y
 +CONFIG_CPUSETS=y
++# BTF for BPF loaders that relocate against kernel types (as Kernarium)
++CONFIG_DEBUG_INFO_DWARF5=y
++CONFIG_DEBUG_INFO_BTF=y
++# X.509 / asymmetric keys for signature checks (fs-verity, keys)
++CONFIG_ASYMMETRIC_KEY_TYPE=y
++CONFIG_ASYMMETRIC_PUBLIC_KEY_SUBTYPE=y
++CONFIG_X509_CERTIFICATE_PARSER=y
++CONFIG_NFT_COMPAT=y
 diff --git a/arch/um/configs/arm64_defconfig b/arch/um/configs/arm64_defconfig
 new file mode 100644
 index 000000000..58ee7483d
@@ -15260,6 +15268,22 @@ index 158a4b959..58dfe874c 100644
  		inode->i_mode &= ~0111;
  		file_seals = memfd_file_seals_ptr(file);
  		if (file_seals) {
+diff --git a/net/core/dev_ioctl.c b/net/core/dev_ioctl.c
+index 784003314..3defc34b8 100644
+--- a/net/core/dev_ioctl.c
++++ b/net/core/dev_ioctl.c
+@@ -697,6 +697,11 @@ void dev_load(struct net *net, const char *name)
+ 	rcu_read_unlock();
+ 
+ 	no_module = !dev;
++	/* Without module support there is nothing to load, and asking
++	 * capable(CAP_SYS_MODULE) only floods the audit log with denials
++	 * each time a program polls for an interface that is not there. */
++	if (!IS_ENABLED(CONFIG_MODULES))
++		return;
+ 	if (no_module && capable(CAP_NET_ADMIN))
+ 		no_module = request_module("netdev-%s", name);
+ 	if (no_module && capable(CAP_SYS_MODULE))
 diff --git a/net/netfilter/Kconfig b/net/netfilter/Kconfig
 index 6cdc994fd..a7bcc0069 100644
 --- a/net/netfilter/Kconfig
