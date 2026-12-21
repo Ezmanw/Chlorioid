@@ -1,5 +1,5 @@
 diff --git a/src/dispatch_common.c b/src/dispatch_common.c
-index 3ba9b0f..8c57cd1 100644
+index 3ba9b0f..ad7b10c 100644
 --- a/src/dispatch_common.c
 +++ b/src/dispatch_common.c
 @@ -633,7 +633,7 @@ bool
@@ -20,7 +20,7 @@ index 3ba9b0f..8c57cd1 100644
          return EGL_NONE;
  
      if (eglQueryContext(eglGetCurrentDisplay(), eglGetCurrentContext(),
-@@ -824,7 +824,7 @@ epoxy_get_bootstrap_proc_address(const char *name)
+@@ -824,12 +824,17 @@ epoxy_get_bootstrap_proc_address(const char *name)
       * non-X11 ES2 context from loading a bunch of X11 junk).
       */
  #if PLATFORM_HAS_EGL
@@ -29,7 +29,17 @@ index 3ba9b0f..8c57cd1 100644
      if (api.egl_handle) {
          int version = 0;
          switch (epoxy_egl_get_current_gl_context_api()) {
-@@ -862,6 +862,10 @@ epoxy_get_proc_address(const char *name)
+         case EGL_OPENGL_API:
++#if defined(__ANDROID__)
++            /* "libGL" is libGLESv2.so on Android: ask the EGL that owns the context */
++            return eglGetProcAddress(name);
++#else
+             return epoxy_gl_dlsym(name);
++#endif
+         case EGL_OPENGL_ES_API:
+             if (eglQueryContext(eglGetCurrentDisplay(),
+                                 eglGetCurrentContext(),
+@@ -862,6 +867,10 @@ epoxy_get_proc_address(const char *name)
      case EGL_OPENGL_ES_API:
          return eglGetProcAddress(name);
      case EGL_NONE:

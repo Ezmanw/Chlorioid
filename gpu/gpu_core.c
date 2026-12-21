@@ -510,6 +510,19 @@ static bool egl_init_mesa(void)
 	}
 	if (!E.MakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_root))
 		return false;
+	{
+		void *(*gpa)(const char *) = dlsym(h, "eglGetProcAddress");
+		const unsigned char *(*gs)(unsigned) = gpa ? (void *)gpa("glGetString") : NULL;
+		unsigned (*ge)(void) = gpa ? (void *)gpa("glGetError") : NULL;
+		void *(*gcc)(void) = dlsym(h, "eglGetCurrentContext");
+
+		logf_("Mesa check: current=%p (root %p) glGetString=%p", gcc ? gcc() : NULL, egl_root, (void *)gs);
+		if (gs) {
+			const char *v = (const char *)gs(0x1F02), *r = (const char *)gs(0x1F01);
+
+			logf_("Mesa GL: %s | %s | error %#x", v ? v : "(null)", r ? r : "(null)", ge ? ge() : 0);
+		}
+	}
 	/* libepoxy (inside virglrenderer) must resolve GL from the same EGL */
 	setenv("EPOXY_EGL_LIB", "libEGL_sodioid.so", 1);
 	egl_desktop = true;
