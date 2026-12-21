@@ -416,13 +416,73 @@ static uint32_t cmd_flush(struct virtio_gpu_resource_flush *c)
 			return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
 		struct iovec iov = { buf, (size_t)w * h * 4 };
 		struct virgl_box box = { 0, 0, 0, w, h, 1 };
-		if (virgl_renderer_transfer_read_iov(r->id, 0, 0, w * 4, 0, &box, 0, &iov, 1) == 0)
+		int rc = virgl_renderer_transfer_read_iov(r->id, 0, 0, w * 4, 0, &box, 0, &iov, 1);
+
+		if (rc == 0)
 			G.sink->present(G.sink->ctx, buf, w, h, w * 4, fmt);
+		if (G.frames == 1 || G.frames % 300 == 0) {
+			uint32_t px = rc == 0 ? *(uint32_t *)(buf + ((size_t)(h / 2) * w + w / 2) * 4) : 0;
+
+			logf_("frame %lu: resource %u %ux%u fmt %u readback %d centre pixel %08x",
+			      (unsigned long)G.frames, r->id, w, h, fmt, rc, px);
+		}
 		return VIRTIO_GPU_RESP_OK_NODATA;
 	}
 #endif
 	G.sink->present(G.sink->ctx, r->pixels, r->width, r->height, r->width * 4, r->format);
 	return VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+/* An EDID 1.4 block for the one scanout: the phone's resolution at 60 Hz and
+ * its real physical size (SODIOID_DISPLAY_MM="w,h" from the app), so Android's
+ * display stack (drm_hwcomposer, SurfaceFlinger) can identify and size it. */
+static uint32_t make_edid(uint8_t *e)
+{
+	uint32_t w = G.width, h = G.height, hb = 160, vb = 30, hso = 48, hsw = 32, vso = 3, vsw = 5;
+	uint32_t wmm = 0, hmm = 0, clk, sum = 0, i;
+	const char *mm = getenv("SODIOID_DISPLAY_MM");
+	static const uint8_t chroma[10] = { 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54 };
+	uint8_t *d;
+
+	if (mm)
+		sscanf(mm, "%u,%u", &wmm, &hmm);
+	if (!wmm || !hmm) {	/* assume ~460 dpi */
+		wmm = w * 254 / 4600;
+		hmm = h * 254 / 4600;
+	}
+	memset(e, 0, 128);
+	memcpy(e, "\x00\xff\xff\xff\xff\xff\xff\x00", 8);
+	e[8] = 0x4D; e[9] = 0xE4;		/* "SOD" */
+	e[10] = 1;				/* product */
+	e[16] = 1; e[17] = 36;			/* week 1, 2026 */
+	e[18] = 1; e[19] = 4;			/* EDID 1.4 */
+	e[20] = 0xA5;				/* digital, 8 bpc, DisplayPort */
+	e[21] = (wmm + 5) / 10; e[22] = (hmm + 5) / 10;
+	e[23] = 0x78;				/* gamma 2.2 */
+	e[24] = 0x06;				/* sRGB, preferred timing native */
+	memcpy(e + 25, chroma, 10);
+	for (i = 38; i < 54; i++)
+		e[i] = 1;			/* no standard timings */
+	d = e + 54;				/* detailed timing */
+	clk = (uint32_t)((uint64_t)(w + hb) * (h + vb) * 60 / 10000);
+	d[0] = clk & 0xff; d[1] = clk >> 8;
+	d[2] = w & 0xff; d[3] = hb & 0xff; d[4] = (w >> 8) << 4 | hb >> 8;
+	d[5] = h & 0xff; d[6] = vb & 0xff; d[7] = (h >> 8) << 4 | vb >> 8;
+	d[8] = hso; d[9] = hsw; d[10] = (vso & 15) << 4 | (vsw & 15);
+	d[11] = (hso >> 8) << 6 | (hsw >> 8) << 4 | (vso >> 4) << 2 | (vsw >> 4);
+	d[12] = wmm & 0xff; d[13] = hmm & 0xff; d[14] = (wmm >> 8) << 4 | (hmm >> 8);
+	d[17] = 0x1E;				/* digital separate sync, +h +v */
+	d = e + 72;				/* monitor name */
+	d[3] = 0xFC;
+	memcpy(d + 5, "Sodioid\n     ", 13);
+	d = e + 90;				/* dummy descriptors */
+	d[3] = 0x10;
+	d = e + 108;
+	d[3] = 0x10;
+	for (i = 0; i < 127; i++)
+		sum += e[i];
+	e[127] = (uint8_t)(256 - sum % 256);
+	return 128;
 }
 
 static void fill_display_info(struct virtio_gpu_resp_display_info *d)
@@ -1139,6 +1199,7 @@ static void handle_ctrl(VuDev *dev, int qidx)
 		static union {
 			struct virtio_gpu_ctrl_hdr hdr;
 			struct virtio_gpu_resp_display_info info;
+			struct virtio_gpu_resp_edid edid;
 			uint8_t raw[64 * 1024];
 		} resp;
 		size_t resp_len = sizeof(resp.hdr);
@@ -1157,6 +1218,13 @@ static void handle_ctrl(VuDev *dev, int qidx)
 			goto reply;
 
 		switch (hdr->type) {
+		case VIRTIO_GPU_CMD_GET_EDID:
+			memset(&resp.edid, 0, sizeof(resp.edid));
+			resp.edid.hdr.type = VIRTIO_GPU_RESP_OK_EDID;
+			resp.edid.size = make_edid(resp.edid.edid);
+			resp_len = sizeof(resp.edid);
+			type = resp.edid.hdr.type;
+			break;
 		case VIRTIO_GPU_CMD_GET_DISPLAY_INFO:
 			fill_display_info(&resp.info);
 			resp_len = sizeof(resp.info);
@@ -1265,7 +1333,7 @@ static void handle_cursor(VuDev *dev, int qidx)
 
 static uint64_t gpu_get_features(VuDev *dev)
 {
-	uint64_t f = 1ULL << VIRTIO_F_VERSION_1;
+	uint64_t f = 1ULL << VIRTIO_F_VERSION_1 | 1ULL << VIRTIO_GPU_F_EDID;
 
 	if (G.virgl)
 		f |= 1ULL << VIRTIO_GPU_F_VIRGL | 1ULL << VIRTIO_GPU_F_RESOURCE_BLOB |
