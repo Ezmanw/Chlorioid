@@ -388,10 +388,10 @@ index 000000000..3afa6ed84
 +#endif
 diff --git a/arch/arm64/um/asm/ptrace.h b/arch/arm64/um/asm/ptrace.h
 new file mode 100644
-index 000000000..b71733c83
+index 000000000..e520e1eac
 --- /dev/null
 +++ b/arch/arm64/um/asm/ptrace.h
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,54 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _ASM_UM_ARM64_PTRACE_H
 +#define _ASM_UM_ARM64_PTRACE_H
@@ -411,6 +411,7 @@ index 000000000..b71733c83
 +
 +#define PT_REGS_X(state, n) UPT_X(&(state)->regs, n)
 +#define PT_REGS_FP(state) UPT_FP(&(state)->regs)
++#define PT_REGS_BP(state) PT_REGS_FP(state)
 +#define PT_REGS_LR(state) UPT_LR(&(state)->regs)
 +#define PT_REGS_PSTATE(state) UPT_PSTATE(&(state)->regs)
 +#define PT_REGS_ORIG_SYSCALL(state) PT_REGS_X(state, 8)
@@ -2249,10 +2250,10 @@ index 721b652ff..aa4e1bfdc 100644
  LINK-$(CONFIG_LD_SCRIPT_DYN) += -no-pie
 diff --git a/arch/um/configs/arm64_defconfig b/arch/um/configs/arm64_defconfig
 new file mode 100644
-index 000000000..0262ca858
+index 000000000..58ee7483d
 --- /dev/null
 +++ b/arch/um/configs/arm64_defconfig
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,38 @@
 +CONFIG_STATIC_LINK=y
 +CONFIG_MAGIC_SYSRQ=y
 +CONFIG_SYSVIPC=y
@@ -2290,6 +2291,7 @@ index 000000000..0262ca858
 +CONFIG_DEBUG_KERNEL=y
 +CONFIG_DEBUG_INFO_NONE=y
 +CONFIG_EARLY_PRINTK=y
++CONFIG_FRAME_POINTER=y
 diff --git a/arch/um/include/asm/cpufeature.h b/arch/um/include/asm/cpufeature.h
 index 4354f6984..2fe73324a 100644
 --- a/arch/um/include/asm/cpufeature.h
@@ -2509,7 +2511,7 @@ index cbafaa684..79fde4f9b 100644
  			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigreturn,
  				 1, 0),
 diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
-index ed2f67848..c7444b065 100644
+index ed2f67848..7d338dd2d 100644
 --- a/arch/um/kernel/um_arch.c
 +++ b/arch/um/kernel/um_arch.c
 @@ -28,6 +28,7 @@
@@ -2536,8 +2538,17 @@ index ed2f67848..c7444b065 100644
  
  	/* OS sanity checks that need to happen before the kernel runs */
  	os_early_checks();
+@@ -396,6 +405,8 @@ int __init linux_main(int argc, char **argv, char **envp)
+ 
+ 	arch_task_struct_size = sizeof(struct task_struct) + host_fp_size;
+ 
++	os_info("Starting the kernel (physmem %llu MiB at 0x%lx, task size 0x%lx, brk 0x%lx)\n",
++		physmem_size >> 20, uml_physmem, task_size, brk_start);
+ 	os_flush_stdout();
+ 
+ 	return start_uml();
 diff --git a/arch/um/os-Linux/main.c b/arch/um/os-Linux/main.c
-index 3c63ce19e..fd78c4f4f 100644
+index 3c63ce19e..9981c469a 100644
 --- a/arch/um/os-Linux/main.c
 +++ b/arch/um/os-Linux/main.c
 @@ -12,6 +12,7 @@
@@ -2548,7 +2559,7 @@ index 3c63ce19e..fd78c4f4f 100644
  #include <as-layout.h>
  #include <init.h>
  #include <kern_util.h>
-@@ -102,6 +103,39 @@ static void __init setup_env_path(void)
+@@ -102,6 +103,91 @@ static void __init setup_env_path(void)
  	}
  }
  
@@ -2575,6 +2586,55 @@ index 3c63ce19e..fd78c4f4f 100644
 +#endif
 +}
 +
++/*
++ * Diagnostics: on SIGPWR (sent by the Android app's hang watchdog) print
++ * where the kernel process is executing and a frame-pointer backtrace.
++ * Async-signal-safe: only write(2) and plain arithmetic.
++ */
++static void put_str(const char *s)
++{
++	if (write(2, s, strlen(s)) < 0) {}
++}
++
++static void put_hex(const char *label, unsigned long v)
++{
++	char b[32];
++	int i = sizeof(b);
++
++	b[--i] = 0;
++	do { b[--i] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v && i > 3);
++	b[--i] = 'x';
++	b[--i] = '0';
++	put_str(label);
++	put_str(b + i);
++}
++
++static void host_where(int sig, siginfo_t *si, void *ctx)
++{
++#ifdef __aarch64__
++	ucontext_t *uc = ctx;
++	unsigned long sp = uc->uc_mcontext.sp;
++	unsigned long fp = uc->uc_mcontext.regs[29];
++	int i;
++
++	put_hex("uml-where: pc=", uc->uc_mcontext.pc);
++	put_hex(" lr=", uc->uc_mcontext.regs[30]);
++	put_hex(" sp=", sp);
++	put_hex(" fault=", uc->uc_mcontext.fault_address);
++	put_str("\numl-where: bt");
++	for (i = 0; i < 24; i++) {
++		unsigned long *frame = (unsigned long *)fp;
++
++		if (!fp || (fp & 7) || fp < sp || fp - sp > (1UL << 20))
++			break;
++		put_hex(" ", frame[1]);
++		sp = fp;
++		fp = frame[0];
++	}
++	put_str("\n");
++#endif
++}
++
 +static void __init install_host_sigsys(void)
 +{
 +	struct sigaction sa;
@@ -2583,12 +2643,15 @@ index 3c63ce19e..fd78c4f4f 100644
 +	sa.sa_sigaction = host_sigsys;
 +	sa.sa_flags = SA_SIGINFO | SA_RESTART;
 +	sigaction(SIGSYS, &sa, NULL);
++
++	sa.sa_sigaction = host_where;
++	sigaction(SIGPWR, &sa, NULL);
 +}
 +
  int __init main(int argc, char **argv, char **envp)
  {
  	char **new_argv;
-@@ -124,6 +158,7 @@ int __init main(int argc, char **argv, char **envp)
+@@ -124,6 +210,7 @@ int __init main(int argc, char **argv, char **envp)
  
  	set_stklim();
  
