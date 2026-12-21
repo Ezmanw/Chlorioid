@@ -38,6 +38,11 @@ export PKG_CONFIG_LIBDIR=$OUT/lib/pkgconfig
 for m in "$W"/mesa-*; do
   grep -q SODIOID "$m/src/util/detect_os.h" ||
     sed -i 's/^#if defined(__ANDROID__)$/#if defined(__ANDROID__) \&\& !defined(SODIOID_PLAIN_BIONIC)/' "$m/src/util/detect_os.h"
+  # An app has no DRM device: let surfaceless EGL run Zink on the Vulkan
+  # driver without one (upstream only does so under LIBGL_ALWAYS_SOFTWARE,
+  # which would also make Zink choose a CPU Vulkan device).
+  sed -i 's/if (!driver_loaded \&\& disp->Options.ForceSoftware) {/if (!driver_loaded \&\& (disp->Options.ForceSoftware || disp->Options.Zink)) {/' \
+    "$m/src/egl/drivers/dri2/platform_surfaceless.c"
 done
 DRM=$(ls -d "$W"/libdrm-* | head -1)
 MESA=$(ls -d "$W"/mesa-* | head -1)

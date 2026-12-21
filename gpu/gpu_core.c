@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -551,9 +552,41 @@ static bool egl_init_android(void)
 	return eglMakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_root);
 }
 
+/* Mesa reports why it failed on stderr, which an app never sees: send stderr
+ * to a file while Mesa starts and copy what it said into the boot log. */
 static bool egl_init(void)
 {
-	return egl_init_mesa() || egl_init_android();
+	char path[300];
+	int saved = -1, fd = -1;
+	bool ok;
+
+	if (gpu_dir[0]) {
+		snprintf(path, sizeof(path), "%s/mesa-start.log", gpu_dir);
+		fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		if (fd >= 0) {
+			fflush(stderr);
+			saved = dup(2);
+			dup2(fd, 2);
+		}
+		setenv("EGL_LOG_LEVEL", "warning", 0);
+	}
+	ok = egl_init_mesa();
+	if (fd >= 0) {
+		char buf[2048], *line, *save = NULL;
+		ssize_t n;
+
+		fflush(stderr);
+		dup2(saved, 2);
+		close(saved);
+		n = pread(fd, buf, sizeof(buf) - 1, 0);
+		close(fd);
+		if (n > 0) {
+			buf[n] = 0;
+			for (line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
+				logf_("Mesa says: %s", line);
+		}
+	}
+	return ok || egl_init_android();
 }
 
 static virgl_renderer_gl_context cb_create_gl_context(void *cookie, int scanout,
