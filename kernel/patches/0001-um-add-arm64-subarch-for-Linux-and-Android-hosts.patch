@@ -2510,8 +2510,40 @@ index cbafaa684..79fde4f9b 100644
  #endif
  			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigreturn,
  				 1, 0),
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+index 5b80a3a89..e582746c7 100644
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -399,6 +399,27 @@ void relay_signal(int sig, struct siginfo *si, struct uml_pt_regs *regs,
+ {
+ 	int code, err;
+ 	if (!UPT_IS_USER(regs)) {
++		unsigned long pc = UPT_IP(regs);
++		u32 insn = 0;
++
++		/* Report even before the console exists (Android debugging). */
++		if (copy_from_kernel_nofault(&insn, (void *)pc, sizeof(insn)))
++			insn = 0;
++		os_warn("uml: kernel-mode signal %d (si_code %d, addr %px) at pc %lx (%pS) insn %08x lr %lx\n",
++			sig, si ? si->si_code : -1, si ? si->si_addr : NULL,
++			pc, (void *)pc, insn,
++#ifdef CONFIG_UML_ARM64
++			UPT_LR(regs)
++#else
++			0UL
++#endif
++			);
++#ifdef CONFIG_UML_ARM64
++		if ((insn & 0xffe0001f) == 0xd4200000)
++			os_warn("uml: brk #0x%x (%s)\n", (insn >> 5) & 0xffff,
++				((insn >> 5) & 0xffff) == 0x800 ? "BUG()" :
++				((insn >> 5) & 0xffff) == 0x3e8 ? "compiler trap" : "other");
++#endif
+ 		if (sig == SIGBUS)
+ 			printk(KERN_ERR "Bus error - the host /dev/shm or /tmp "
+ 			       "mount likely just ran out of space\n");
 diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
-index ed2f67848..7d338dd2d 100644
+index ed2f67848..1a7431390 100644
 --- a/arch/um/kernel/um_arch.c
 +++ b/arch/um/kernel/um_arch.c
 @@ -28,6 +28,7 @@
@@ -2547,8 +2579,22 @@ index ed2f67848..7d338dd2d 100644
  	os_flush_stdout();
  
  	return start_uml();
+@@ -410,6 +421,13 @@ void __init setup_arch(char **cmdline_p)
+ {
+ 	u8 rng_seed[32];
+ 
++	/*
++	 * Parse early params (earlyprintk) first, as native arm64 does, so a
++	 * failure while setting up physical memory is visible.
++	 */
++	strscpy(boot_command_line, command_line, COMMAND_LINE_SIZE);
++	parse_early_param();
++
+ 	stack_protections((unsigned long) init_task.stack);
+ 	setup_physmem(uml_physmem, uml_reserved, physmem_size);
+ 	uml_dtb_init();
 diff --git a/arch/um/os-Linux/main.c b/arch/um/os-Linux/main.c
-index 3c63ce19e..9981c469a 100644
+index 3c63ce19e..d17bb1857 100644
 --- a/arch/um/os-Linux/main.c
 +++ b/arch/um/os-Linux/main.c
 @@ -12,6 +12,7 @@
@@ -2559,7 +2605,7 @@ index 3c63ce19e..9981c469a 100644
  #include <as-layout.h>
  #include <init.h>
  #include <kern_util.h>
-@@ -102,6 +103,91 @@ static void __init setup_env_path(void)
+@@ -102,6 +103,112 @@ static void __init setup_env_path(void)
  	}
  }
  
@@ -2635,6 +2681,27 @@ index 3c63ce19e..9981c469a 100644
 +#endif
 +}
 +
++/*
++ * When started by an Android app, the kernel inherits the app's process
++ * group, blocked signals and ignored signals.  UML signals its own process
++ * group on exit and relies on default dispositions (abort() needs SIGABRT),
++ * so start clean: own session, nothing blocked, nothing ignored.
++ */
++static void __init reset_host_process_state(void)
++{
++	sigset_t none;
++	int sig;
++
++	setsid();
++	for (sig = 1; sig < NSIG; sig++) {
++		if (sig == SIGKILL || sig == SIGSTOP)
++			continue;
++		signal(sig, SIG_DFL);
++	}
++	sigemptyset(&none);
++	sigprocmask(SIG_SETMASK, &none, NULL);
++}
++
 +static void __init install_host_sigsys(void)
 +{
 +	struct sigaction sa;
@@ -2651,10 +2718,11 @@ index 3c63ce19e..9981c469a 100644
  int __init main(int argc, char **argv, char **envp)
  {
  	char **new_argv;
-@@ -124,6 +210,7 @@ int __init main(int argc, char **argv, char **envp)
+@@ -124,6 +231,8 @@ int __init main(int argc, char **argv, char **envp)
  
  	set_stklim();
  
++	reset_host_process_state();
 +	install_host_sigsys();
  	setup_env_path();
  
