@@ -1,3 +1,5 @@
+#include <sys/un.h>
+#include <sys/socket.h>
 // Guest-side test init for the Sodioid engine (runs INSIDE the UML guest).
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -84,6 +86,22 @@ int main(int argc, char **argv) {
         }
         printf("[guest] mmap_rnd_bits accepted %d\n", got);
         CHECK("mmap_rnd_bits/compat_bits tunables", ok);
+    }
+
+    /* the kernel copies Android log messages sent to /dev/socket/logdw */
+    {
+        mkdir("/dev", 0755); mkdir("/dev/socket", 0755);
+        int srv = socket(AF_UNIX, SOCK_DGRAM, 0), cli = socket(AF_UNIX, SOCK_DGRAM, 0);
+        struct sockaddr_un a = { .sun_family = AF_UNIX };
+        strcpy(a.sun_path, "/dev/socket/logdw");
+        unlink(a.sun_path);
+        bind(srv, (struct sockaddr *)&a, sizeof(a));
+        connect(cli, (struct sockaddr *)&a, sizeof(a));
+        char pkt[64] = {0};
+        pkt[0] = 0; pkt[11] = 6;
+        strcpy(pkt + 12, "SodioidTest"); strcpy(pkt + 24, "tap works");
+        CHECK("logdw message sent", send(cli, pkt, 34, 0) == 34);
+        close(cli); close(srv);
     }
 
     pthread_t t; void *r;

@@ -16252,6 +16252,75 @@ index 000000000..18ce6ba07
 +MODULE_LICENSE("GPL");
 +MODULE_ALIAS("ipt_quota2");
 +MODULE_ALIAS("ip6t_quota2");
+diff --git a/net/unix/af_unix.c b/net/unix/af_unix.c
+index 9c92d13aa..a277e247c 100644
+--- a/net/unix/af_unix.c
++++ b/net/unix/af_unix.c
+@@ -2113,6 +2113,54 @@ static void unix_orphan_scm(struct sock *sk, struct sk_buff *skb)
+  *	Send AF_UNIX data.
+  */
+ 
++
++#ifdef CONFIG_UML
++/*
++ * Sodioid: copy Android log messages (liblog -> logd over /dev/socket/logdw)
++ * of priority >= logcat_tap (default W) into the kernel log, so the host app
++ * sees why a guest process died without adb.  0 turns the tap off.
++ */
++static int logcat_tap = 5;
++module_param(logcat_tap, int, 0644);
++
++static void unix_logcat_tap(struct sock *other, struct sk_buff *skb)
++{
++	static DEFINE_RATELIMIT_STATE(rs, HZ, 60);
++	struct unix_address *addr;
++	char buf[600], *tag, *msg, *end;
++	int n, prio;
++
++	if (!logcat_tap || skb->len < 14)
++		return;
++	addr = smp_load_acquire(&unix_sk(other)->addr);
++	if (!addr || addr->len < (int)offsetof(struct sockaddr_un, sun_path) + 17 ||
++	    memcmp(addr->name->sun_path, "/dev/socket/logdw", 17))
++		return;
++	n = min_t(int, skb->len, sizeof(buf) - 1);
++	if (skb_copy_bits(skb, 0, buf, n))
++		return;
++	buf[n] = 0;
++	/* header: u8 log id, u16 tid, u32 sec, u32 nsec; then prio, tag\0, msg\0 */
++	if (buf[0] == 2 || buf[0] == 7 || buf[0] == 8)	/* events, stats, security: binary */
++		return;
++	prio = buf[11];
++	if (prio < logcat_tap && buf[0] != 4)
++		return;
++	tag = buf + 12;
++	end = memchr(tag, 0, buf + n - tag);
++	if (!end)
++		return;
++	msg = end + 1;
++	if (msg >= buf + n)
++		msg = "";
++	for (end = msg; *end; end++)
++		if (*end == '\n')
++			*end = ' ';
++	if (__ratelimit(&rs))
++		pr_info("logcat %c %s: %s\n", "??VDIWEF"[prio & 7], tag, msg);
++}
++#endif
++
+ static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
+ 			      size_t len)
+ {
+@@ -2213,6 +2261,9 @@ static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
+ 	err = unix_maybe_add_creds(skb, sk, other);
+ 	if (err)
+ 		goto out_sock_put;
++#ifdef CONFIG_UML
++	unix_logcat_tap(other, skb);
++#endif
+ 
+ restart:
+ 	sk_locked = 0;
 diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
 index 211d2f2f5..2e480f886 100644
 --- a/security/selinux/hooks.c
