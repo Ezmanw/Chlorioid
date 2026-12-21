@@ -33,6 +33,10 @@ sed -i 's/      if with_host_windows or with_host_darwin$/      if with_host_win
 grep -q EPOXY_EGL_LIB "$W/libepoxy/src/dispatch_common.c" ||
   sed -i 's/get_dlopen_handle(&api.egl_handle, EGL_LIB,/get_dlopen_handle(\&api.egl_handle, getenv("EPOXY_EGL_LIB") ? getenv("EPOXY_EGL_LIB") : EGL_LIB,/' \
     "$W/libepoxy/src/dispatch_common.c"
+# ...and find the current context's API even before anything else loaded EGL
+# (otherwise desktop-GL entry points resolve to NULL on Android).
+perl -0pi -e 's/    if \(!api\.egl_handle\)\n        return EGL_NONE;/    if (!api.egl_handle \&\& !get_dlopen_handle(\&api.egl_handle, getenv("EPOXY_EGL_LIB") ? getenv("EPOXY_EGL_LIB") : EGL_LIB, false, true))\n        return EGL_NONE;/' \
+  "$W/libepoxy/src/dispatch_common.c"
 export PKG_CONFIG_LIBDIR=$OUT/lib/pkgconfig
 (cd "$W/libepoxy" && meson setup --reconfigure b --cross-file ../cross.ini -Dglx=no -Dx11=false -Degl=yes \
    -Dtests=false -Ddocs=false --prefix="$OUT" --default-library=static >/dev/null && ninja -C b install >/dev/null)
