@@ -1,0 +1,42 @@
+diff --git a/src/dispatch_common.c b/src/dispatch_common.c
+index 3ba9b0f..8c57cd1 100644
+--- a/src/dispatch_common.c
++++ b/src/dispatch_common.c
+@@ -633,7 +633,7 @@ bool
+ epoxy_load_egl(bool exit_if_fails, bool load)
+ {
+ #if PLATFORM_HAS_EGL
+-    return get_dlopen_handle(&api.egl_handle, EGL_LIB, exit_if_fails, load);
++    return get_dlopen_handle(&api.egl_handle, getenv("EPOXY_EGL_LIB") ? getenv("EPOXY_EGL_LIB") : EGL_LIB, exit_if_fails, load);
+ #else
+     return false;
+ #endif
+@@ -784,7 +784,7 @@ epoxy_egl_get_current_gl_context_api(void)
+ {
+     EGLint curapi;
+ 
+-    if (!api.egl_handle)
++    if (!api.egl_handle && !get_dlopen_handle(&api.egl_handle, getenv("EPOXY_EGL_LIB") ? getenv("EPOXY_EGL_LIB") : EGL_LIB, false, true))
+         return EGL_NONE;
+ 
+     if (eglQueryContext(eglGetCurrentDisplay(), eglGetCurrentContext(),
+@@ -824,7 +824,7 @@ epoxy_get_bootstrap_proc_address(const char *name)
+      * non-X11 ES2 context from loading a bunch of X11 junk).
+      */
+ #if PLATFORM_HAS_EGL
+-    get_dlopen_handle(&api.egl_handle, EGL_LIB, false, true);
++    get_dlopen_handle(&api.egl_handle, getenv("EPOXY_EGL_LIB") ? getenv("EPOXY_EGL_LIB") : EGL_LIB, false, true);
+     if (api.egl_handle) {
+         int version = 0;
+         switch (epoxy_egl_get_current_gl_context_api()) {
+@@ -862,6 +862,10 @@ epoxy_get_proc_address(const char *name)
+     case EGL_OPENGL_ES_API:
+         return eglGetProcAddress(name);
+     case EGL_NONE:
++#if defined(__ANDROID__)
++        if (get_dlopen_handle(&api.egl_handle, getenv("EPOXY_EGL_LIB") ? getenv("EPOXY_EGL_LIB") : EGL_LIB, false, true))
++            return eglGetProcAddress(name);
++#endif
+         break;
+     }
+ #endif

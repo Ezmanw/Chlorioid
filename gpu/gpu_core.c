@@ -803,6 +803,13 @@ static bool virgl_start(void)
 	}
 	if (!egl_desktop)
 		flags |= VIRGL_RENDERER_USE_GLES;
+	{
+		extern bool epoxy_is_desktop_gl(void);
+		extern int epoxy_gl_version(void);
+
+		logf_("GL as libepoxy sees it: %s %d", epoxy_is_desktop_gl() ? "desktop" : "ES",
+		      epoxy_gl_version());
+	}
 	r = virgl_renderer_init(&G, flags, &virgl_cbs);
 	if (r) {
 		logf_("virglrenderer with Venus failed (%d); trying without Venus", r);
