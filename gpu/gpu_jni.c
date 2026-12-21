@@ -113,7 +113,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved)
 /* Listen on the socket and serve in the background. Returns 0 or -errno. */
 JNIEXPORT jint JNICALL
 Java_dev_sodioid_Gpu_nativeStart(JNIEnv *env, jclass cls, jobject engine,
-				 jstring path, jint w, jint h)
+				 jstring path, jint w, jint h, jboolean allow3d)
 {
 	const char *p = (*env)->GetStringUTFChars(env, path, NULL);
 	struct serve_args *a;
@@ -128,6 +128,7 @@ Java_dev_sodioid_Gpu_nativeStart(JNIEnv *env, jclass cls, jobject engine,
 	(*env)->ReleaseStringUTFChars(env, path, p);
 	if (listen_fd < 0)
 		return listen_fd;
+	gpu_allow_3d(allow3d);
 	a = malloc(sizeof(*a));
 	a->w = w;
 	a->h = h;

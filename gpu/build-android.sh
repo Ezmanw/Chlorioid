@@ -7,8 +7,12 @@ NDK=$(ls -d "$SDK"/ndk/* | sort -V | tail -1)
 CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang
 L=third_party/libvhost-user
 mkdir -p out
-$CC -shared -fPIC -O2 -D_GNU_SOURCE -Wall -Wno-unused-parameter \
-  -Ithird_party/shim -I$L -I$L/include -Ithird_party -Wl,-z,max-page-size=16384 \
+# virglrenderer (virgl GLES + Venus) and libepoxy, built by build-virgl.sh
+V=${VIRGL_PREFIX:-$PWD/out/virgl}
+$CC -shared -fPIC -O2 -D_GNU_SOURCE -DSODIOID_VIRGL -Wall -Wno-unused-parameter \
+  -Ithird_party/shim -I$L -I$L/include -Ithird_party -I$V/include -I$V/include/virgl \
+  -Wl,-z,max-page-size=16384 \
   -o out/libsodioidgpu.so gpu_core.c gpu_jni.c $L/libvhost-user.c \
-  -landroid -llog
+  $V/lib/libvirglrenderer.a $V/lib/libepoxy.a \
+  -landroid -llog -lEGL -lGLESv2 -lnativewindow -ldl -lm
 echo built out/libsodioidgpu.so

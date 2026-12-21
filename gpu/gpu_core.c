@@ -3,9 +3,10 @@
  * Sodioid virtio-gpu device: a vhost-user backend for the UML kernel's
  * virtio_uml transport (virtio_uml.device=<socket>:16).
  *
- * Stage 1: the 2D command set (resources, backing, transfers, scanout,
- * flush) so the guest framebuffer reaches a display sink. Stage 2 adds
- * virglrenderer (virgl + Venus) behind the same command dispatch.
+ * Without SODIOID_VIRGL: the 2D command set only (test harness).
+ * With SODIOID_VIRGL (Android): virglrenderer serves 3D, virgl (GLES via
+ * EGL contexts this file creates) and Venus (Vulkan), with blob resources
+ * mapped into the guest through the vhost-user shared-memory aperture.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -26,16 +27,48 @@
 #include "standard-headers/linux/virtio_gpu.h"
 #include "gpu_core.h"
 
+#ifdef SODIOID_VIRGL
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include "virglrenderer.h"
+#include "virgl_hw.h"
+#endif
+
 #define GPU_MAX_WATCHES 32
-#define GPU_MAX_RESOURCES 4096
+#define GPU_MAX_RESOURCES 65536
+#define GPU_MAX_PENDING 1024
+#define GPU_MAX_CTX 256
 #define GPU_QUEUE_CONTROL 0
 #define GPU_QUEUE_CURSOR 1
 
+/* vhost-user shared-memory aperture (see the kernel's virtio_uml) */
+#define SHM_REGION_HOST_VISIBLE 1
+#define SHM_SIZE (1ULL << 30)
+#define SHM_ALIGN (16ULL * 1024)
+#define VHOST_USER_GET_SHMEM_CONFIG 44
+#ifndef VHOST_USER_PROTOCOL_F_SHMEM
+#define VHOST_USER_PROTOCOL_F_SHMEM 22
+#endif
+
+#ifndef VIRTIO_GPU_CAPSET_VENUS
+#define VIRTIO_GPU_CAPSET_VENUS 4
+#endif
+
 struct gpu_resource {
 	uint32_t id, format, width, height;
-	uint8_t *pixels;		/* host copy, width*height*4 */
+	uint8_t *pixels;		/* 2D path: host copy, width*height*4 */
 	struct iovec *backing;		/* guest pages, mapped */
 	unsigned int nr_backing;
+	uint64_t blob_size;		/* blob resources */
+	int64_t shm_offset;		/* mapped blob: offset in aperture, else -1 */
+};
+
+struct pending {
+	VuVirtqElement *elem;
+	struct virtio_gpu_ctrl_hdr resp;
+	uint64_t fence_id;
+	uint32_t ctx_id, ring_idx;
+	bool ctx_fence;
 };
 
 struct watch {
@@ -46,15 +79,32 @@ struct watch {
 
 static struct gpu_state {
 	VuDev dev;
+	int conn;
 	const struct gpu_sink *sink;
 	uint32_t width, height;
-	struct gpu_resource res[GPU_MAX_RESOURCES];
+	struct gpu_resource *res;	/* GPU_MAX_RESOURCES */
 	uint32_t scanout_res;		/* resource on scanout 0, 0 = disabled */
+	bool scanout_blob;
+	uint32_t scanout_w, scanout_h, scanout_fmt, scanout_stride, scanout_offset;
+	uint8_t *scan_buf;		/* readback buffer for 3D scanouts */
+	size_t scan_buf_size;
 	struct watch watches[GPU_MAX_WATCHES];
 	int nr_watches;
+	struct pending pending[GPU_MAX_PENDING];
+	int nr_pending;
+	uint32_t contexts[GPU_MAX_CTX];
+	int nr_contexts;
+	bool virgl;
 	bool quit;
 	unsigned long frames;
 } G;
+
+static int allow_3d = 1;
+
+void gpu_allow_3d(int allow)
+{
+	allow_3d = allow;
+}
 
 static void logf_(const char *fmt, ...)
 {
@@ -68,6 +118,15 @@ static void logf_(const char *fmt, ...)
 		G.sink->log(G.sink->ctx, buf);
 	else
 		fprintf(stderr, "sodioid-gpu: %s\n", buf);
+}
+
+static size_t sg_size(const struct iovec *sg, unsigned int n)
+{
+	size_t t = 0;
+
+	while (n--)
+		t += sg[n].iov_len;
+	return t;
 }
 
 static size_t sg_to_buf(const struct iovec *sg, unsigned int n, void *buf, size_t len)
@@ -98,10 +157,10 @@ static size_t sg_from_buf(const struct iovec *sg, unsigned int n, const void *bu
 	return done;
 }
 
-/* Request buffer: header + up to 16384 backing entries. */
-static uint8_t req[4096 + 16384 * sizeof(struct virtio_gpu_mem_entry)];
+/* Request buffer; larger requests (command streams) get a heap buffer. */
+static uint8_t reqbuf[64 * 1024];
 
-/* ---------------- resources ---------------- */
+/* ---------------- resources (common) ---------------- */
 
 static struct gpu_resource *res_get(uint32_t id)
 {
@@ -110,82 +169,45 @@ static struct gpu_resource *res_get(uint32_t id)
 	return &G.res[id];
 }
 
-static void res_free_backing(struct gpu_resource *r)
+static struct gpu_resource *res_new(uint32_t id)
 {
-	free(r->backing);
-	r->backing = NULL;
-	r->nr_backing = 0;
+	if (!id || id >= GPU_MAX_RESOURCES || G.res[id].id)
+		return NULL;
+	memset(&G.res[id], 0, sizeof(G.res[id]));
+	G.res[id].id = id;
+	G.res[id].shm_offset = -1;
+	return &G.res[id];
 }
 
-static uint32_t cmd_create_2d(struct virtio_gpu_resource_create_2d *c)
+/* Map guest memory entries to host iovecs. Caller frees *out. */
+static uint32_t map_entries(struct virtio_gpu_mem_entry *ents, unsigned int n,
+			    struct iovec **out)
 {
-	struct gpu_resource *r;
-
-	if (!c->resource_id || c->resource_id >= GPU_MAX_RESOURCES ||
-	    G.res[c->resource_id].id)
-		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
-	if (!c->width || !c->height || c->width > 16384 || c->height > 16384)
-		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
-	r = &G.res[c->resource_id];
-	r->pixels = calloc((size_t)c->width * c->height, 4);
-	if (!r->pixels)
-		return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
-	r->id = c->resource_id;
-	r->format = c->format;
-	r->width = c->width;
-	r->height = c->height;
-	return VIRTIO_GPU_RESP_OK_NODATA;
-}
-
-static uint32_t cmd_unref(struct virtio_gpu_resource_unref *c)
-{
-	struct gpu_resource *r = res_get(c->resource_id);
-
-	if (!r)
-		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
-	if (G.scanout_res == r->id)
-		G.scanout_res = 0;
-	res_free_backing(r);
-	free(r->pixels);
-	memset(r, 0, sizeof(*r));
-	return VIRTIO_GPU_RESP_OK_NODATA;
-}
-
-static uint32_t cmd_attach_backing(struct virtio_gpu_resource_attach_backing *c,
-				   struct virtio_gpu_mem_entry *ents,
-				   unsigned int nr_avail)
-{
-	struct gpu_resource *r = res_get(c->resource_id);
+	struct iovec *iov = calloc(n ? n : 1, sizeof(*iov));
 	unsigned int i;
 
-	if (!r)
-		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
-	if (c->nr_entries > nr_avail || c->nr_entries > 16384)
-		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
-	res_free_backing(r);
-	r->backing = calloc(c->nr_entries ? c->nr_entries : 1, sizeof(*r->backing));
-	if (!r->backing)
+	if (!iov)
 		return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
-	for (i = 0; i < c->nr_entries; i++) {
+	for (i = 0; i < n; i++) {
 		uint64_t len = ents[i].length;
 		void *va = vu_gpa_to_va(&G.dev, &len, ents[i].addr);
 
 		if (!va || len != ents[i].length) {
-			logf_("backing entry %u (gpa %#llx len %u) not mapped", i,
+			logf_("guest memory %#llx+%u not mapped",
 			      (unsigned long long)ents[i].addr, ents[i].length);
-			res_free_backing(r);
+			free(iov);
 			return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
 		}
-		r->backing[i].iov_base = va;
-		r->backing[i].iov_len = ents[i].length;
+		iov[i].iov_base = va;
+		iov[i].iov_len = ents[i].length;
 	}
-	r->nr_backing = c->nr_entries;
+	*out = iov;
 	return VIRTIO_GPU_RESP_OK_NODATA;
 }
 
-/* Copy [offset, offset+len) of the guest backing into dst. */
-static void backing_read(struct gpu_resource *r, uint64_t offset, void *dst,
-			 size_t len)
+/* ---------------- 2D path (no virglrenderer) ---------------- */
+
+static void backing_read(struct gpu_resource *r, uint64_t offset, void *dst, size_t len)
 {
 	unsigned int i;
 	uint8_t *d = dst;
@@ -205,12 +227,124 @@ static void backing_read(struct gpu_resource *r, uint64_t offset, void *dst,
 	}
 }
 
+static uint32_t cmd_create_2d(struct virtio_gpu_resource_create_2d *c)
+{
+	struct gpu_resource *r;
+
+	if (!c->width || !c->height || c->width > 16384 || c->height > 16384)
+		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+	r = res_new(c->resource_id);
+	if (!r)
+		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+	r->format = c->format;
+	r->width = c->width;
+	r->height = c->height;
+#ifdef SODIOID_VIRGL
+	if (G.virgl) {
+		struct virgl_renderer_resource_create_args a = {
+			.handle = c->resource_id, .target = 2 /* PIPE_TEXTURE_2D */,
+			.format = c->format, .bind = 1 << 1 /* render target */,
+			.width = c->width, .height = c->height, .depth = 1,
+			.array_size = 1, .flags = VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP,
+		};
+		if (virgl_renderer_resource_create(&a, NULL, 0)) {
+			r->id = 0;
+			return VIRTIO_GPU_RESP_ERR_UNSPEC;
+		}
+		return VIRTIO_GPU_RESP_OK_NODATA;
+	}
+#endif
+	r->pixels = calloc((size_t)c->width * c->height, 4);
+	if (!r->pixels) {
+		r->id = 0;
+		return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+	}
+	return VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+static void res_detach(struct gpu_resource *r)
+{
+#ifdef SODIOID_VIRGL
+	if (G.virgl && r->backing) {
+		struct iovec *iov = NULL;
+		int n = 0;
+
+		virgl_renderer_resource_detach_iov(r->id, &iov, &n);
+	}
+#endif
+	free(r->backing);
+	r->backing = NULL;
+	r->nr_backing = 0;
+}
+
+static uint32_t cmd_unref(struct virtio_gpu_resource_unref *c)
+{
+	struct gpu_resource *r = res_get(c->resource_id);
+
+	if (!r)
+		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+	if (G.scanout_res == r->id)
+		G.scanout_res = 0;
+#ifdef SODIOID_VIRGL
+	if (G.virgl && r->shm_offset >= 0)
+		vu_shmem_unmap(&G.dev, SHM_REGION_HOST_VISIBLE, r->shm_offset,
+			       (r->blob_size + SHM_ALIGN - 1) & ~(SHM_ALIGN - 1));
+#endif
+	res_detach(r);
+#ifdef SODIOID_VIRGL
+	if (G.virgl)
+		virgl_renderer_resource_unref(r->id);
+#endif
+	free(r->pixels);
+	memset(r, 0, sizeof(*r));
+	return VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+static uint32_t cmd_attach_backing(struct virtio_gpu_resource_attach_backing *c,
+				   struct virtio_gpu_mem_entry *ents, unsigned int nr_avail)
+{
+	struct gpu_resource *r = res_get(c->resource_id);
+	struct iovec *iov;
+	uint32_t st;
+
+	if (!r)
+		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+	if (c->nr_entries > nr_avail || c->nr_entries > 262144)
+		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+	res_detach(r);
+	st = map_entries(ents, c->nr_entries, &iov);
+	if (st != VIRTIO_GPU_RESP_OK_NODATA)
+		return st;
+	r->backing = iov;
+	r->nr_backing = c->nr_entries;
+#ifdef SODIOID_VIRGL
+	if (G.virgl && virgl_renderer_resource_attach_iov(r->id, iov, c->nr_entries)) {
+		free(iov);
+		r->backing = NULL;
+		r->nr_backing = 0;
+		return VIRTIO_GPU_RESP_ERR_UNSPEC;
+	}
+#endif
+	return VIRTIO_GPU_RESP_OK_NODATA;
+}
+
 static uint32_t cmd_transfer_to_host_2d(struct virtio_gpu_transfer_to_host_2d *c)
 {
 	struct gpu_resource *r = res_get(c->resource_id);
 	uint32_t y;
 
-	if (!r || !r->nr_backing)
+	if (!r)
+		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+#ifdef SODIOID_VIRGL
+	if (G.virgl) {
+		struct virgl_box box = { c->r.x, c->r.y, 0, c->r.width, c->r.height, 1 };
+
+		return virgl_renderer_transfer_write_iov(r->id, 0, 0, 0, 0, &box,
+							 c->offset, NULL, 0) ?
+		       VIRTIO_GPU_RESP_ERR_UNSPEC : VIRTIO_GPU_RESP_OK_NODATA;
+	}
+#endif
+	if (!r->nr_backing || !r->pixels)
 		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
 	if (c->r.x + c->r.width > r->width || c->r.y + c->r.height > r->height)
 		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
@@ -229,10 +363,24 @@ static uint32_t cmd_set_scanout(struct virtio_gpu_set_scanout *c)
 		return VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID;
 	if (c->resource_id && !res_get(c->resource_id))
 		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+	if (G.scanout_res != c->resource_id)
+		logf_("scanout 0 -> resource %u (%ux%u)", c->resource_id,
+		      c->r.width, c->r.height);
 	G.scanout_res = c->resource_id;
-	logf_("scanout 0 -> resource %u (%ux%u)", c->resource_id,
-	      c->r.width, c->r.height);
+	G.scanout_blob = false;
+	G.scanout_w = c->r.width;
+	G.scanout_h = c->r.height;
 	return VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+static uint8_t *scan_buf(size_t size)
+{
+	if (G.scan_buf_size < size) {
+		free(G.scan_buf);
+		G.scan_buf = malloc(size);
+		G.scan_buf_size = G.scan_buf ? size : 0;
+	}
+	return G.scan_buf;
 }
 
 static uint32_t cmd_flush(struct virtio_gpu_resource_flush *c)
@@ -241,11 +389,38 @@ static uint32_t cmd_flush(struct virtio_gpu_resource_flush *c)
 
 	if (!r)
 		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
-	if (r->id == G.scanout_res && G.sink && G.sink->present) {
-		G.frames++;
-		G.sink->present(G.sink->ctx, r->pixels, r->width, r->height,
-				r->width * 4, r->format);
+	if (r->id != G.scanout_res || !G.sink || !G.sink->present)
+		return VIRTIO_GPU_RESP_OK_NODATA;
+	G.frames++;
+#ifdef SODIOID_VIRGL
+	if (G.virgl) {
+		uint32_t w = G.scanout_w ? G.scanout_w : r->width;
+		uint32_t h = G.scanout_h ? G.scanout_h : r->height;
+		uint32_t fmt = G.scanout_blob ? G.scanout_fmt : r->format;
+		uint8_t *buf;
+
+		if (G.scanout_blob) {
+			void *map = NULL;
+			uint64_t sz = 0;
+
+			if (!virgl_renderer_resource_map(r->id, &map, &sz) && map) {
+				G.sink->present(G.sink->ctx, (uint8_t *)map + G.scanout_offset,
+						w, h, G.scanout_stride, fmt);
+				virgl_renderer_resource_unmap(r->id);
+				return VIRTIO_GPU_RESP_OK_NODATA;
+			}
+		}
+		buf = scan_buf((size_t)w * h * 4);
+		if (!buf)
+			return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+		struct iovec iov = { buf, (size_t)w * h * 4 };
+		struct virgl_box box = { 0, 0, 0, w, h, 1 };
+		if (virgl_renderer_transfer_read_iov(r->id, 0, 0, w * 4, 0, &box, 0, &iov, 1) == 0)
+			G.sink->present(G.sink->ctx, buf, w, h, w * 4, fmt);
+		return VIRTIO_GPU_RESP_OK_NODATA;
 	}
+#endif
+	G.sink->present(G.sink->ctx, r->pixels, r->width, r->height, r->width * 4, r->format);
 	return VIRTIO_GPU_RESP_OK_NODATA;
 }
 
@@ -258,25 +433,455 @@ static void fill_display_info(struct virtio_gpu_resp_display_info *d)
 	d->pmodes[0].enabled = 1;
 }
 
+/* ---------------- 3D path (virglrenderer) ---------------- */
+
+#ifdef SODIOID_VIRGL
+
+static EGLDisplay egl_dpy = EGL_NO_DISPLAY;
+static EGLConfig egl_cfg;
+static EGLContext egl_root = EGL_NO_CONTEXT;
+
+static bool egl_init(void)
+{
+	static const EGLint cfg_attr[] = {
+		EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+		EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+		EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+		EGL_NONE,
+	};
+	static const EGLint ctx_attr[] = {
+		EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE,
+	};
+	EGLint n = 0;
+
+	egl_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+	if (egl_dpy == EGL_NO_DISPLAY || !eglInitialize(egl_dpy, NULL, NULL))
+		return false;
+	if (!eglChooseConfig(egl_dpy, cfg_attr, &egl_cfg, 1, &n) || n < 1)
+		return false;
+	eglBindAPI(EGL_OPENGL_ES_API);
+	egl_root = eglCreateContext(egl_dpy, egl_cfg, EGL_NO_CONTEXT, ctx_attr);
+	if (egl_root == EGL_NO_CONTEXT)
+		return false;
+	return eglMakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_root);
+}
+
+static virgl_renderer_gl_context cb_create_gl_context(void *cookie, int scanout,
+						      struct virgl_renderer_gl_ctx_param *p)
+{
+	EGLint attr[] = {
+		EGL_CONTEXT_MAJOR_VERSION, p->major_ver,
+		EGL_CONTEXT_MINOR_VERSION, p->minor_ver, EGL_NONE,
+	};
+	EGLContext c = eglCreateContext(egl_dpy, egl_cfg,
+					p->shared ? egl_root : EGL_NO_CONTEXT, attr);
+
+	return c == EGL_NO_CONTEXT ? NULL : (virgl_renderer_gl_context)c;
+}
+
+static void cb_destroy_gl_context(void *cookie, virgl_renderer_gl_context c)
+{
+	eglDestroyContext(egl_dpy, (EGLContext)c);
+}
+
+static int cb_make_current(void *cookie, int scanout, virgl_renderer_gl_context c)
+{
+	return eglMakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, (EGLContext)c) ? 0 : -1;
+}
+
+static void *cb_get_egl_display(void *cookie)
+{
+	return egl_dpy;
+}
+
+static void respond(VuVirtqElement *elem, void *resp, size_t len);
+
+static void complete_fences(bool ctx_fence, uint32_t ctx_id, uint32_t ring, uint64_t fence)
+{
+	int i = 0;
+
+	while (i < G.nr_pending) {
+		struct pending *p = &G.pending[i];
+
+		if (p->ctx_fence == ctx_fence && p->fence_id <= fence &&
+		    (!ctx_fence || (p->ctx_id == ctx_id && p->ring_idx == ring))) {
+			respond(p->elem, &p->resp, sizeof(p->resp));
+			G.pending[i] = G.pending[--G.nr_pending];
+			continue;
+		}
+		i++;
+	}
+}
+
+static void cb_write_fence(void *cookie, uint32_t fence)
+{
+	complete_fences(false, 0, 0, fence);
+}
+
+static void cb_write_context_fence(void *cookie, uint32_t ctx_id, uint32_t ring, uint64_t fence)
+{
+	complete_fences(true, ctx_id, ring, fence);
+}
+
+static struct virgl_renderer_callbacks virgl_cbs = {
+	.version = 4,
+	.write_fence = cb_write_fence,
+	.create_gl_context = cb_create_gl_context,
+	.destroy_gl_context = cb_destroy_gl_context,
+	.make_current = cb_make_current,
+	.write_context_fence = cb_write_context_fence,
+	.get_egl_display = cb_get_egl_display,
+};
+
+static void virgl_log(enum virgl_log_level_flags level, const char *message, void *user)
+{
+	char line[400];
+	size_t n = strlen(message);
+
+	snprintf(line, sizeof(line), "virgl: %.*s", (int)(n && message[n - 1] == '\n' ? n - 1 : n), message);
+	logf_("%s", line);
+}
+
+static bool virgl_start(void)
+{
+	int flags = VIRGL_RENDERER_USE_GLES | VIRGL_RENDERER_USE_EXTERNAL_BLOB |
+		    VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER;
+	int r;
+
+	virgl_set_log_callback(virgl_log, NULL, NULL);
+	if (!egl_init()) {
+		logf_("EGL init failed (%#x): 3D disabled", eglGetError());
+		return false;
+	}
+	r = virgl_renderer_init(&G, flags, &virgl_cbs);
+	if (r) {
+		logf_("virglrenderer with Venus failed (%d); trying without Venus", r);
+		flags &= ~(VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER);
+		r = virgl_renderer_init(&G, flags, &virgl_cbs);
+	}
+	if (r) {
+		logf_("virglrenderer init failed (%d): 3D disabled", r);
+		return false;
+	}
+	logf_("3D: virglrenderer up (GLES %s, Venus %s)",
+	      (const char *)eglQueryString(egl_dpy, EGL_VERSION),
+	      flags & VIRGL_RENDERER_VENUS ? "on" : "off");
+	return true;
+}
+
+static const uint32_t capset_ids[] = {
+	VIRTIO_GPU_CAPSET_VIRGL, VIRTIO_GPU_CAPSET_VIRGL2, VIRTIO_GPU_CAPSET_VENUS,
+};
+#define NR_CAPSETS (sizeof(capset_ids) / sizeof(capset_ids[0]))
+
+static void ctx_track(uint32_t id, bool add)
+{
+	int i;
+
+	for (i = 0; i < G.nr_contexts; i++) {
+		if (G.contexts[i] == id) {
+			if (!add)
+				G.contexts[i] = G.contexts[--G.nr_contexts];
+			return;
+		}
+	}
+	if (add && G.nr_contexts < GPU_MAX_CTX)
+		G.contexts[G.nr_contexts++] = id;
+}
+
+static void virgl_poll(void)
+{
+	int i;
+
+	virgl_renderer_poll();
+	for (i = 0; i < G.nr_contexts; i++)
+		virgl_renderer_context_poll(G.contexts[i]);
+}
+
+/* Handles 3D commands; returns false if the command is not a 3D one. */
+static bool virgl_cmd(struct virtio_gpu_ctrl_hdr *hdr, size_t len, void *resp,
+		      size_t *resp_len, uint32_t *type)
+{
+	switch (hdr->type) {
+	case VIRTIO_GPU_CMD_GET_CAPSET_INFO: {
+		struct virtio_gpu_get_capset_info *c = (void *)hdr;
+		struct virtio_gpu_resp_capset_info *ri = resp;
+		uint32_t ver = 0, size = 0;
+
+		if (c->capset_index >= NR_CAPSETS) {
+			*type = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+			return true;
+		}
+		virgl_renderer_get_cap_set(capset_ids[c->capset_index], &ver, &size);
+		memset(ri, 0, sizeof(*ri));
+		ri->capset_id = capset_ids[c->capset_index];
+		ri->capset_max_version = ver;
+		ri->capset_max_size = size;
+		*resp_len = sizeof(*ri);
+		*type = VIRTIO_GPU_RESP_OK_CAPSET_INFO;
+		return true;
+	}
+	case VIRTIO_GPU_CMD_GET_CAPSET: {
+		struct virtio_gpu_get_capset *c = (void *)hdr;
+		struct virtio_gpu_resp_capset *rc = resp;
+		uint32_t ver = 0, size = 0;
+
+		virgl_renderer_get_cap_set(c->capset_id, &ver, &size);
+		if (!size || c->capset_version > ver ||
+		    sizeof(*rc) + size > 64 * 1024) {
+			*type = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+			return true;
+		}
+		memset(rc, 0, sizeof(*rc) + size);
+		virgl_renderer_fill_caps(c->capset_id, c->capset_version, rc->capset_data);
+		*resp_len = sizeof(*rc) + size;
+		*type = VIRTIO_GPU_RESP_OK_CAPSET;
+		return true;
+	}
+	case VIRTIO_GPU_CMD_CTX_CREATE: {
+		struct virtio_gpu_ctx_create *c = (void *)hdr;
+		uint32_t nlen = c->nlen < sizeof(c->debug_name) ? c->nlen : sizeof(c->debug_name);
+		int r = c->context_init ?
+			virgl_renderer_context_create_with_flags(hdr->ctx_id, c->context_init, nlen, c->debug_name) :
+			virgl_renderer_context_create(hdr->ctx_id, nlen, c->debug_name);
+
+		if (!r) {
+			ctx_track(hdr->ctx_id, true);
+			logf_("context %u created (%.*s, capset %u)", hdr->ctx_id, (int)nlen,
+			      c->debug_name, c->context_init & 0xff);
+		}
+		*type = r ? VIRTIO_GPU_RESP_ERR_UNSPEC : VIRTIO_GPU_RESP_OK_NODATA;
+		return true;
+	}
+	case VIRTIO_GPU_CMD_CTX_DESTROY:
+		virgl_renderer_context_destroy(hdr->ctx_id);
+		ctx_track(hdr->ctx_id, false);
+		*type = VIRTIO_GPU_RESP_OK_NODATA;
+		return true;
+	case VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE:
+	case VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE: {
+		struct virtio_gpu_ctx_resource *c = (void *)hdr;
+
+		if (hdr->type == VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE)
+			virgl_renderer_ctx_attach_resource(hdr->ctx_id, c->resource_id);
+		else
+			virgl_renderer_ctx_detach_resource(hdr->ctx_id, c->resource_id);
+		*type = VIRTIO_GPU_RESP_OK_NODATA;
+		return true;
+	}
+	case VIRTIO_GPU_CMD_RESOURCE_CREATE_3D: {
+		struct virtio_gpu_resource_create_3d *c = (void *)hdr;
+		struct gpu_resource *r = res_new(c->resource_id);
+		struct virgl_renderer_resource_create_args a = {
+			.handle = c->resource_id, .target = c->target, .format = c->format,
+			.bind = c->bind, .width = c->width, .height = c->height,
+			.depth = c->depth, .array_size = c->array_size,
+			.last_level = c->last_level, .nr_samples = c->nr_samples,
+			.flags = c->flags,
+		};
+
+		if (!r) {
+			*type = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+			return true;
+		}
+		r->format = c->format;
+		r->width = c->width;
+		r->height = c->height;
+		if (virgl_renderer_resource_create(&a, NULL, 0)) {
+			r->id = 0;
+			*type = VIRTIO_GPU_RESP_ERR_UNSPEC;
+		} else {
+			*type = VIRTIO_GPU_RESP_OK_NODATA;
+		}
+		return true;
+	}
+	case VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D:
+	case VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D: {
+		struct virtio_gpu_transfer_host_3d *c = (void *)hdr;
+		struct virgl_box box = { c->box.x, c->box.y, c->box.z, c->box.w, c->box.h, c->box.d };
+		int r = hdr->type == VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D ?
+			virgl_renderer_transfer_write_iov(c->resource_id, hdr->ctx_id, c->level, c->stride,
+							  c->layer_stride, &box, c->offset, NULL, 0) :
+			virgl_renderer_transfer_read_iov(c->resource_id, hdr->ctx_id, c->level, c->stride,
+							 c->layer_stride, &box, c->offset, NULL, 0);
+
+		*type = r ? VIRTIO_GPU_RESP_ERR_UNSPEC : VIRTIO_GPU_RESP_OK_NODATA;
+		return true;
+	}
+	case VIRTIO_GPU_CMD_SUBMIT_3D: {
+		struct virtio_gpu_cmd_submit *c = (void *)hdr;
+
+		if (sizeof(*c) + c->size > len || (c->size & 3)) {
+			*type = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+			return true;
+		}
+		*type = virgl_renderer_submit_cmd(c + 1, hdr->ctx_id, c->size / 4) ?
+			VIRTIO_GPU_RESP_ERR_UNSPEC : VIRTIO_GPU_RESP_OK_NODATA;
+		return true;
+	}
+	case VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB: {
+		struct virtio_gpu_resource_create_blob *c = (void *)hdr;
+		size_t have = len > sizeof(*c) ? (len - sizeof(*c)) / sizeof(struct virtio_gpu_mem_entry) : 0;
+		struct gpu_resource *r;
+		struct iovec *iov = NULL;
+		uint32_t st;
+
+		if (c->nr_entries > have) {
+			*type = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+			return true;
+		}
+		r = res_new(c->resource_id);
+		if (!r) {
+			*type = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+			return true;
+		}
+		if (c->nr_entries) {
+			st = map_entries((void *)(c + 1), c->nr_entries, &iov);
+			if (st != VIRTIO_GPU_RESP_OK_NODATA) {
+				r->id = 0;
+				*type = st;
+				return true;
+			}
+		}
+		struct virgl_renderer_resource_create_blob_args a = {
+			.res_handle = c->resource_id, .ctx_id = hdr->ctx_id,
+			.blob_mem = c->blob_mem, .blob_flags = c->blob_flags,
+			.blob_id = c->blob_id, .size = c->size,
+			.iovecs = iov, .num_iovs = c->nr_entries,
+		};
+		if (virgl_renderer_resource_create_blob(&a)) {
+			free(iov);
+			r->id = 0;
+			*type = VIRTIO_GPU_RESP_ERR_UNSPEC;
+			return true;
+		}
+		r->backing = iov;
+		r->nr_backing = c->nr_entries;
+		r->blob_size = c->size;
+		*type = VIRTIO_GPU_RESP_OK_NODATA;
+		return true;
+	}
+	case VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB: {
+		struct virtio_gpu_resource_map_blob *c = (void *)hdr;
+		struct virtio_gpu_resp_map_info *mi = resp;
+		struct gpu_resource *r = res_get(c->resource_id);
+		uint64_t len_al;
+		uint32_t fd_type = 0, info = 0;
+		int fd = -1;
+
+		if (!r || !r->blob_size || (c->offset & (SHM_ALIGN - 1))) {
+			*type = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+			return true;
+		}
+		len_al = (r->blob_size + SHM_ALIGN - 1) & ~(SHM_ALIGN - 1);
+		if (c->offset + len_al > SHM_SIZE) {
+			*type = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+			return true;
+		}
+		if (virgl_renderer_resource_export_blob(r->id, &fd_type, &fd) || fd < 0) {
+			logf_("blob %u cannot be exported for mapping", r->id);
+			*type = VIRTIO_GPU_RESP_ERR_UNSPEC;
+			return true;
+		}
+		if (!vu_shmem_map(&G.dev, SHM_REGION_HOST_VISIBLE, 0, c->offset, len_al,
+				  VHOST_USER_FLAG_MAP_RW, fd)) {
+			logf_("blob %u: guest refused the mapping (fd type %u)", r->id, fd_type);
+			close(fd);
+			*type = VIRTIO_GPU_RESP_ERR_UNSPEC;
+			return true;
+		}
+		close(fd);
+		r->shm_offset = c->offset;
+		virgl_renderer_resource_get_map_info(r->id, &info);
+		memset(mi, 0, sizeof(*mi));
+		mi->map_info = info;
+		*resp_len = sizeof(*mi);
+		*type = VIRTIO_GPU_RESP_OK_MAP_INFO;
+		return true;
+	}
+	case VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: {
+		struct virtio_gpu_resource_unmap_blob *c = (void *)hdr;
+		struct gpu_resource *r = res_get(c->resource_id);
+
+		if (!r || r->shm_offset < 0) {
+			*type = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+			return true;
+		}
+		vu_shmem_unmap(&G.dev, SHM_REGION_HOST_VISIBLE, r->shm_offset,
+			       (r->blob_size + SHM_ALIGN - 1) & ~(SHM_ALIGN - 1));
+		r->shm_offset = -1;
+		*type = VIRTIO_GPU_RESP_OK_NODATA;
+		return true;
+	}
+	case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB: {
+		struct virtio_gpu_set_scanout_blob *c = (void *)hdr;
+
+		if (c->scanout_id != 0) {
+			*type = VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID;
+			return true;
+		}
+		if (c->resource_id && !res_get(c->resource_id)) {
+			*type = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+			return true;
+		}
+		if (G.scanout_res != c->resource_id)
+			logf_("scanout 0 -> blob %u (%ux%u fmt %u stride %u)", c->resource_id,
+			      c->width, c->height, c->format, c->strides[0]);
+		G.scanout_res = c->resource_id;
+		G.scanout_blob = true;
+		G.scanout_w = c->width;
+		G.scanout_h = c->height;
+		G.scanout_fmt = c->format;
+		G.scanout_stride = c->strides[0];
+		G.scanout_offset = c->offsets[0];
+		*type = VIRTIO_GPU_RESP_OK_NODATA;
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+#endif /* SODIOID_VIRGL */
+
 /* ---------------- queues ---------------- */
+
+static void respond(VuVirtqElement *elem, void *resp, size_t len)
+{
+	VuVirtq *vq = vu_get_queue(&G.dev, GPU_QUEUE_CONTROL);
+
+	sg_from_buf(elem->in_sg, elem->in_num, resp, len);
+	vu_queue_push(&G.dev, vq, elem, len);
+	vu_queue_notify(&G.dev, vq);
+	free(elem);
+}
 
 static void handle_ctrl(VuDev *dev, int qidx)
 {
 	VuVirtq *vq = vu_get_queue(dev, qidx);
 	VuVirtqElement *elem;
-	bool pushed = false;
 
 	while ((elem = vu_queue_pop(dev, vq, sizeof(*elem)))) {
-		size_t len = sg_to_buf(elem->out_sg, elem->out_num, req, sizeof(req));
-		struct virtio_gpu_ctrl_hdr *hdr = (void *)req;
-		union {
+		size_t total = sg_size(elem->out_sg, elem->out_num);
+		uint8_t *req = total > sizeof(reqbuf) ? malloc(total) : reqbuf;
+		size_t len;
+		struct virtio_gpu_ctrl_hdr *hdr;
+		static union {
 			struct virtio_gpu_ctrl_hdr hdr;
 			struct virtio_gpu_resp_display_info info;
+			uint8_t raw[64 * 1024];
 		} resp;
 		size_t resp_len = sizeof(resp.hdr);
 		uint32_t type = VIRTIO_GPU_RESP_ERR_UNSPEC;
 
-		memset(&resp, 0, sizeof(resp));
+		if (!req) {
+			vu_queue_push(dev, vq, elem, 0);
+			vu_queue_notify(dev, vq);
+			free(elem);
+			continue;
+		}
+		len = sg_to_buf(elem->out_sg, elem->out_num, req, total);
+		hdr = (void *)req;
+		memset(&resp.hdr, 0, sizeof(resp.hdr));
 		if (len < sizeof(*hdr))
 			goto reply;
 
@@ -314,12 +919,16 @@ static void handle_ctrl(VuDev *dev, int qidx)
 			struct gpu_resource *r = res_get(c->resource_id);
 
 			if (r)
-				res_free_backing(r);
+				res_detach(r);
 			type = r ? VIRTIO_GPU_RESP_OK_NODATA :
 				   VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
 			break;
 		}
 		default:
+#ifdef SODIOID_VIRGL
+			if (G.virgl && virgl_cmd(hdr, len, &resp, &resp_len, &type))
+				break;
+#endif
 			logf_("unsupported command %#x", hdr->type);
 			type = VIRTIO_GPU_RESP_ERR_UNSPEC;
 			break;
@@ -329,18 +938,40 @@ reply:
 			logf_("cmd %#x -> %#x", len >= sizeof(*hdr) ? hdr->type : 0, type);
 		resp.hdr.type = type;
 		if (len >= sizeof(*hdr) && (hdr->flags & VIRTIO_GPU_FLAG_FENCE)) {
-			/* 2D work completes synchronously, so fences signal now */
 			resp.hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
 			resp.hdr.fence_id = hdr->fence_id;
 			resp.hdr.ctx_id = hdr->ctx_id;
+#ifdef SODIOID_VIRGL
+			/* Reply once the GPU has finished everything before the fence. */
+			if (G.virgl && resp_len == sizeof(resp.hdr) && G.nr_pending < GPU_MAX_PENDING) {
+				struct pending *p = &G.pending[G.nr_pending];
+				bool ring = hdr->flags & VIRTIO_GPU_FLAG_INFO_RING_IDX;
+				int r;
+
+				if (ring) {
+					resp.hdr.flags |= VIRTIO_GPU_FLAG_INFO_RING_IDX;
+					resp.hdr.ring_idx = hdr->ring_idx;
+				}
+				*p = (struct pending){ elem, resp.hdr, hdr->fence_id, hdr->ctx_id,
+						       hdr->ring_idx, ring };
+				G.nr_pending++;
+				r = ring ? virgl_renderer_context_create_fence(hdr->ctx_id, 0,
+									      hdr->ring_idx, hdr->fence_id) :
+					   virgl_renderer_create_fence(hdr->fence_id, hdr->ctx_id);
+				if (r) {
+					G.nr_pending--;
+					respond(elem, &resp, resp_len);
+				}
+				if (req != reqbuf)
+					free(req);
+				continue;
+			}
+#endif
 		}
-		sg_from_buf(elem->in_sg, elem->in_num, &resp, resp_len);
-		vu_queue_push(dev, vq, elem, resp_len);
-		free(elem);
-		pushed = true;
+		respond(elem, &resp, resp_len);
+		if (req != reqbuf)
+			free(req);
 	}
-	if (pushed)
-		vu_queue_notify(dev, vq);
 }
 
 static void handle_cursor(VuDev *dev, int qidx)
@@ -349,7 +980,7 @@ static void handle_cursor(VuDev *dev, int qidx)
 	VuVirtqElement *elem;
 	bool pushed = false;
 
-	/* No hardware cursor yet (Android uses touch); just complete them. */
+	/* No hardware cursor (Android uses touch); just complete them. */
 	while ((elem = vu_queue_pop(dev, vq, sizeof(*elem)))) {
 		vu_queue_push(dev, vq, elem, 0);
 		free(elem);
@@ -363,7 +994,12 @@ static void handle_cursor(VuDev *dev, int qidx)
 
 static uint64_t gpu_get_features(VuDev *dev)
 {
-	return 1ULL << VIRTIO_F_VERSION_1;
+	uint64_t f = 1ULL << VIRTIO_F_VERSION_1;
+
+	if (G.virgl)
+		f |= 1ULL << VIRTIO_GPU_F_VIRGL | 1ULL << VIRTIO_GPU_F_RESOURCE_BLOB |
+		     1ULL << VIRTIO_GPU_F_CONTEXT_INIT;
+	return f;
 }
 
 static void gpu_set_features(VuDev *dev, uint64_t features)
@@ -372,14 +1008,46 @@ static void gpu_set_features(VuDev *dev, uint64_t features)
 
 static uint64_t gpu_get_protocol_features(VuDev *dev)
 {
-	return 1ULL << VHOST_USER_PROTOCOL_F_CONFIG;
+	uint64_t f = 1ULL << VHOST_USER_PROTOCOL_F_CONFIG;
+
+	if (G.virgl)
+		f |= 1ULL << VHOST_USER_PROTOCOL_F_SHMEM;
+	return f;
+}
+
+/*
+ * VHOST_USER_GET_SHMEM_CONFIG: one host-visible region (id 1) of 1 GiB.
+ * The reply is larger than libvhost-user's message buffer, so send it here.
+ */
+static int gpu_process_msg(VuDev *dev, VhostUserMsg *vmsg, int *do_reply)
+{
+	struct {
+		uint32_t request, flags, size;
+		uint32_t num_regions, padding;
+		uint64_t sizes[256];
+	} __attribute__((packed)) r;
+
+	if (vmsg->request != VHOST_USER_GET_SHMEM_CONFIG)
+		return 0;
+	memset(&r, 0, sizeof(r));
+	r.request = VHOST_USER_GET_SHMEM_CONFIG;
+	r.flags = 1 /* version */ | (1 << 2) /* reply */;
+	r.size = sizeof(r) - 12;
+	r.num_regions = 1;
+	r.sizes[SHM_REGION_HOST_VISIBLE] = SHM_SIZE;
+	if (write(dev->sock, &r, sizeof(r)) != (ssize_t)sizeof(r))
+		logf_("shared-memory config reply failed");
+	*do_reply = 0;
+	return 1;
 }
 
 static int gpu_get_config(VuDev *dev, uint8_t *config, uint32_t len)
 {
 	struct virtio_gpu_config c = {
 		.num_scanouts = 1,
-		.num_capsets = 0,
+#ifdef SODIOID_VIRGL
+		.num_capsets = G.virgl ? NR_CAPSETS : 0,
+#endif
 	};
 
 	memset(config, 0, len);
@@ -407,6 +1075,7 @@ static const VuDevIface gpu_iface = {
 	.get_features = gpu_get_features,
 	.set_features = gpu_set_features,
 	.get_protocol_features = gpu_get_protocol_features,
+	.process_msg = gpu_process_msg,
 	.queue_set_started = gpu_queue_started,
 	.get_config = gpu_get_config,
 	.set_config = gpu_set_config,
@@ -476,11 +1145,23 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 	G.sink = sink;
 	G.width = width;
 	G.height = height;
+	G.res = calloc(GPU_MAX_RESOURCES, sizeof(*G.res));
+	if (!G.res)
+		return -ENOMEM;
+#ifdef SODIOID_VIRGL
+	/* GL contexts are bound to this thread, which also serves the device. */
+	if (allow_3d)
+		G.virgl = virgl_start();
+	else
+		logf_("3D disabled (a previous 3D start crashed the app)");
+#endif
 
 	conn = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
 	if (conn < 0)
 		return -errno;
-	logf_("kernel connected (display %ux%u)", width, height);
+	G.conn = conn;
+	logf_("kernel connected (display %ux%u, %s)", width, height,
+	      G.virgl ? "3D" : "2D only");
 	if (!vu_init(&G.dev, 2, conn, gpu_panic, NULL, set_watch, remove_watch,
 		     &gpu_iface)) {
 		close(conn);
@@ -494,11 +1175,16 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 		pfd[n++] = (struct pollfd){ conn, POLLIN, 0 };
 		for (i = 0; i < G.nr_watches; i++)
 			pfd[n++] = (struct pollfd){ G.watches[i].fd, POLLIN, 0 };
-		if (poll(pfd, n, -1) < 0) {
+		/* While fences are outstanding, poll the renderer every ms. */
+		if (poll(pfd, n, G.nr_pending ? 1 : -1) < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
 		}
+#ifdef SODIOID_VIRGL
+		if (G.virgl && G.nr_pending)
+			virgl_poll();
+#endif
 		if (pfd[0].revents & (POLLHUP | POLLERR)) {
 			logf_("kernel disconnected");
 			break;

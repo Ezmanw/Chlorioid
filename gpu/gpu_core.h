@@ -13,6 +13,9 @@ struct gpu_sink {
 };
 
 /* Create the listening socket the kernel connects to (virtio_uml.device=). */
+/* Allow the 3D renderer (virglrenderer) when built in. Default: on. */
+void gpu_allow_3d(int allow);
+
 int gpu_listen(const char *path);
 
 /* Accept the kernel and serve the device until it disconnects. */
