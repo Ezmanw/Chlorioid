@@ -552,14 +552,128 @@ static bool egl_init_android(void)
 	return eglMakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_root);
 }
 
+/* A crash inside the GPU stack (Mesa, the Vulkan driver, virglrenderer) kills
+ * the whole app without a word.  Record where it happened, async-signal-safely
+ * enough for diagnosis, and report it on the next start. */
+#include <signal.h>
+#include <ucontext.h>
+static int crash_fd = -1;
+static struct sigaction crash_old[32];
+
+static void crash_put(const char *s)
+{
+	if (crash_fd >= 0 && s)
+		(void)!write(crash_fd, s, strlen(s));
+}
+
+static void crash_hex(uint64_t v)
+{
+	char b[19] = "0x";
+	int i;
+
+	for (i = 0; i < 16; i++)
+		b[2 + i] = "0123456789abcdef"[(v >> (60 - 4 * i)) & 15];
+	b[18] = 0;
+	crash_put(b);
+}
+
+static void crash_handler(int sig, siginfo_t *si, void *uc)
+{
+	uint64_t pc = ((ucontext_t *)uc)->uc_mcontext.pc;
+	uint64_t lr = ((ucontext_t *)uc)->uc_mcontext.regs[30];
+	uint64_t addrs[2] = { pc, lr };
+	const char *names[2] = { "pc ", " lr " };
+	int i;
+
+	crash_put("GPU stack crashed: signal ");
+	crash_hex((uint64_t)sig);
+	crash_put(" fault ");
+	crash_hex((uint64_t)(uintptr_t)si->si_addr);
+	for (i = 0; i < 2; i++) {
+		Dl_info di;
+
+		crash_put(names[i]);
+		if (dladdr((void *)(uintptr_t)addrs[i], &di) && di.dli_fname) {
+			const char *b = strrchr(di.dli_fname, '/');
+
+			crash_put(b ? b + 1 : di.dli_fname);
+			crash_put("+");
+			crash_hex(addrs[i] - (uint64_t)(uintptr_t)di.dli_fbase);
+			if (di.dli_sname) {
+				crash_put(" (");
+				crash_put(di.dli_sname);
+				crash_put(")");
+			}
+		} else {
+			crash_hex(addrs[i]);
+		}
+	}
+	crash_put("\n");
+	fsync(crash_fd);
+	sigaction(sig, &crash_old[sig], NULL);	/* let Android's handler run */
+}
+
+static void crash_watch(void)
+{
+	static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE };
+	char path[300], buf[1024];
+	struct sigaction sa;
+	unsigned int i;
+	ssize_t n;
+	int fd;
+
+	if (!gpu_dir[0] || crash_fd >= 0)
+		return;
+	snprintf(path, sizeof(path), "%s/gpu-crash.txt", gpu_dir);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (n > 0) {
+			char *line, *save = NULL;
+
+			buf[n] = 0;
+			for (line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
+				logf_("last run: %s", line);
+		}
+	}
+	crash_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = crash_handler;
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+	for (i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++)
+		sigaction(sigs[i], &sa, &crash_old[sigs[i]]);
+}
+
 /* Mesa reports why it failed on stderr, which an app never sees: send stderr
- * to a file while Mesa starts and copy what it said into the boot log. */
+ * to a file while Mesa starts and copy what it said into the boot log.  If the
+ * app died during the last start, that file still holds Mesa's last words. */
 static bool egl_init(void)
 {
 	char path[300];
 	int saved = -1, fd = -1;
 	bool ok;
 
+	crash_watch();
+	if (gpu_dir[0]) {
+		char old[2048];
+		ssize_t m;
+
+		snprintf(path, sizeof(path), "%s/mesa-start.log", gpu_dir);
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd >= 0) {
+			m = read(fd, old, sizeof(old) - 1);
+			close(fd);
+			fd = -1;
+			if (m > 0) {
+				char *line, *save = NULL;
+
+				old[m] = 0;
+				for (line = strtok_r(old, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
+					logf_("Mesa before the last crash: %s", line);
+			}
+		}
+	}
 	if (gpu_dir[0]) {
 		snprintf(path, sizeof(path), "%s/mesa-start.log", gpu_dir);
 		fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -580,6 +694,7 @@ static bool egl_init(void)
 		close(saved);
 		n = pread(fd, buf, sizeof(buf) - 1, 0);
 		close(fd);
+		unlink(path);	/* a file left behind means the app died in Mesa */
 		if (n > 0) {
 			buf[n] = 0;
 			for (line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
