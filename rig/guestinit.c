@@ -66,9 +66,23 @@ int main(int argc, char **argv) {
         int f = open("/proc/sys/vm/mmap_rnd_compat_bits", O_RDWR);
         if (f >= 0 && write(f, "16", 2) == 2 && pread(f, b, 7, 0) > 0 && atoi(b) == 16) ok = 1;
         if (f >= 0) close(f);
-        f = open("/proc/sys/vm/mmap_rnd_bits", O_RDWR);
-        if (!(f >= 0 && write(f, "24", 2) == 2)) ok = 0;
-        if (f >= 0) close(f);
+        /* like init's SetMmapRndBitsMin(33, 24): the largest value the
+           kernel accepts, then programs must still start */
+        int got = 0;
+        for (int v = 33; v >= 24 && !got; v--) {
+            char nb[8]; int n = snprintf(nb, sizeof nb, "%d", v);
+            f = open("/proc/sys/vm/mmap_rnd_bits", O_RDWR);
+            if (f >= 0 && write(f, nb, n) == n) got = v;
+            if (f >= 0) close(f);
+        }
+        if (!got) ok = 0;
+        for (int i = 0; i < 8 && ok; i++) {
+            pid_t c = fork();
+            if (c == 0) { if (access("/dyn", X_OK) == 0) execl("/dyn", "/dyn", NULL); execl("/init", "/init", "child-exec", NULL); _exit(1); }
+            int cs; waitpid(c, &cs, 0);
+            if (!(WIFEXITED(cs) && WEXITSTATUS(cs) == 42)) ok = 0;
+        }
+        printf("[guest] mmap_rnd_bits accepted %d\n", got);
         CHECK("mmap_rnd_bits/compat_bits tunables", ok);
     }
 

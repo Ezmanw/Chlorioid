@@ -40,10 +40,10 @@ index 000000000..0d95969a3
 +KBUILD_CFLAGS += -DUML_VHOST_USER_SHMEM
 diff --git a/arch/arm64/um/Kconfig b/arch/arm64/um/Kconfig
 new file mode 100644
-index 000000000..4527014ce
+index 000000000..05a8de0af
 --- /dev/null
 +++ b/arch/arm64/um/Kconfig
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,54 @@
 +# SPDX-License-Identifier: GPL-2.0
 +
 +config UML_ARM64
@@ -68,9 +68,12 @@ index 000000000..4527014ce
 +	int
 +	default 18
 +
++# Like arm64 with 4K pages and 39-bit VA: VA_BITS - PAGE_SHIFT - 3.  The
++# guest's task size is 512 GiB, so more bits would put mmap_base below zero
++# once Android's init raises mmap_rnd_bits as far as the kernel allows.
 +config ARCH_MMAP_RND_BITS_MAX
 +	int
-+	default 29
++	default 24
 +
 +# Android's init insists on /proc/sys/vm/mmap_rnd_compat_bits accepting 16
 +# whenever the image lists 32-bit ABIs, and reboots otherwise.  There are no
