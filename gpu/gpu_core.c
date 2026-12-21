@@ -412,15 +412,39 @@ static uint32_t cmd_flush(struct virtio_gpu_resource_flush *c)
 				return VIRTIO_GPU_RESP_OK_NODATA;
 			}
 		}
-		buf = scan_buf((size_t)w * h * 4);
+		/* A scanout blob's host resource need not be a w x h RGBA texture:
+		 * the guest allocator may back it with a byte-wide (R8) texture or a
+		 * plain buffer.  Read its bytes in the resource's own layout and
+		 * present them with the scanout's stride. */
+		struct virgl_renderer_resource_info ri;
+		uint32_t stride = w * 4, rw = w, rh = h, rstride = w * 4;
+		static unsigned int info_logged;
+
+		memset(&ri, 0, sizeof(ri));
+		if (G.scanout_blob && !virgl_renderer_resource_get_info(r->id, &ri)) {
+			stride = G.scanout_stride ? G.scanout_stride : w * 4;
+			if (ri.height <= 1) {			/* buffer */
+				rw = stride * h;
+				rh = 1;
+				rstride = 0;
+			} else if (ri.width * 4 != stride) {	/* 1 byte per texel */
+				rw = stride;
+				rh = h;
+				rstride = stride;
+			}
+			if (info_logged++ < 3)
+				logf_("scanout blob %u is virgl format %u %ux%u (scanout stride %u): reading %ux%u",
+				      r->id, ri.virgl_format, ri.width, ri.height, stride, rw, rh);
+		}
+		buf = scan_buf((size_t)stride * h);
 		if (!buf)
 			return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
-		struct iovec iov = { buf, (size_t)w * h * 4 };
-		struct virgl_box box = { 0, 0, 0, w, h, 1 };
-		int rc = virgl_renderer_transfer_read_iov(r->id, 0, 0, w * 4, 0, &box, 0, &iov, 1);
+		struct iovec iov = { buf, (size_t)stride * h };
+		struct virgl_box box = { 0, 0, 0, rw, rh, 1 };
+		int rc = virgl_renderer_transfer_read_iov(r->id, 0, 0, rstride, 0, &box, 0, &iov, 1);
 
 		if (rc == 0)
-			G.sink->present(G.sink->ctx, buf, w, h, w * 4, fmt);
+			G.sink->present(G.sink->ctx, buf, w, h, stride, fmt);
 		if (G.frames == 1 || G.frames % 300 == 0) {
 			uint32_t px = rc == 0 ? *(uint32_t *)(buf + ((size_t)(h / 2) * w + w / 2) * 4) : 0;
 			size_t nz = 0, i;
