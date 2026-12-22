@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "gpu_core.h"
 #include "standard-headers/linux/virtio_gpu.h"
 
@@ -45,6 +46,14 @@ static void present(void *ctx, const void *pixels, uint32_t w, uint32_t h,
 	}
 	fclose(f);
 	rename(tmp, path);
+	{	/* FRAME_EVERY=N also keeps every Nth frame */
+		const char *n = getenv("FRAME_EVERY");
+
+		if (n && atoi(n) > 0 && frames % atoi(n) == 0) {
+			snprintf(tmp, sizeof(tmp), "%s/f%05lu.ppm", outdir, frames);
+			link(path, tmp);
+		}
+	}
 	if (frames == 1 || frames % 50 == 0)
 		fprintf(stderr, "sodioid-gpu: frame %lu (%ux%u fmt %u)\n", frames, w, h, fmt);
 }

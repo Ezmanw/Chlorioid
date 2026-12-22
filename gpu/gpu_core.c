@@ -551,6 +551,13 @@ static struct {
 
 #include <dlfcn.h>
 
+static const char *mesa_egl_lib(void)
+{
+	const char *l = getenv("SODIOID_EGL_LIB");	/* test builds on Linux */
+
+	return l ? l : "libEGL_sodioid.so";
+}
+
 static bool egl_init_mesa(void)
 {
 	static const EGLint cfg_attr[] = {
@@ -575,7 +582,7 @@ static bool egl_init_mesa(void)
 		setenv("MESA_SHADER_CACHE_DIR", cache, 0);
 		setenv("XDG_CACHE_HOME", gpu_dir, 0);
 	}
-	h = dlopen("libEGL_sodioid.so", RTLD_NOW | RTLD_LOCAL);
+	h = dlopen(mesa_egl_lib(), RTLD_NOW | RTLD_LOCAL);
 	if (!h) {
 		logf_("Mesa EGL not loaded (%s)", dlerror());
 		return false;
@@ -615,7 +622,7 @@ static bool egl_init_mesa(void)
 		}
 	}
 	/* libepoxy (inside virglrenderer) must resolve GL from the same EGL */
-	setenv("EPOXY_EGL_LIB", "libEGL_sodioid.so", 1);
+	setenv("EPOXY_EGL_LIB", mesa_egl_lib(), 1);
 	egl_desktop = true;
 	return true;
 }
@@ -683,8 +690,12 @@ static void crash_hex(uint64_t v)
 
 static void crash_handler(int sig, siginfo_t *si, void *uc)
 {
+#ifdef __aarch64__
 	uint64_t pc = ((ucontext_t *)uc)->uc_mcontext.pc;
 	uint64_t lr = ((ucontext_t *)uc)->uc_mcontext.regs[30];
+#else
+	uint64_t pc = 0, lr = 0;
+#endif
 	uint64_t addrs[2] = { pc, lr };
 	const char *names[2] = { "pc ", " lr " };
 	int i;
@@ -820,7 +831,12 @@ static virgl_renderer_gl_context cb_create_gl_context(void *cookie, int scanout,
 	EGLContext c;
 
 	E.BindAPI(egl_desktop ? EGL_OPENGL_API : EGL_OPENGL_ES_API);
-	c = E.CreateContext(egl_dpy, egl_cfg, p->shared ? egl_root : EGL_NO_CONTEXT, attr);
+	/* One share group for everything.  vrend asks for its context 0 with
+	 * shared = false because it is the first of the group, creates every
+	 * buffer and texture there, and expects all later contexts to see them.
+	 * Leaving context 0 outside egl_root's group makes each guest context
+	 * draw with objects that do not exist in its group. */
+	c = E.CreateContext(egl_dpy, egl_cfg, egl_root, attr);
 	return c == EGL_NO_CONTEXT ? NULL : (virgl_renderer_gl_context)c;
 }
 
@@ -998,6 +1014,13 @@ static bool virgl_cmd(struct virtio_gpu_ctrl_hdr *hdr, size_t len, void *resp,
 		}
 		memset(rc, 0, sizeof(*rc) + size);
 		virgl_renderer_fill_caps(c->capset_id, c->capset_version, rc->capset_data);
+		/* vrend's persistent buffers live in the GL driver's memory and
+		 * cannot be exported for the guest to map.  A guest offered
+		 * GL_ARB_buffer_storage streams its vertices through such
+		 * mappings and draws nothing (black screen), so withhold it. */
+		if (c->capset_id == 2 && size >= sizeof(struct virgl_caps_v2))
+			((union virgl_caps *)rc->capset_data)->v2.capability_bits &=
+				~VIRGL_CAP_ARB_BUFFER_STORAGE;
 		*resp_len = sizeof(*rc) + size;
 		*type = VIRTIO_GPU_RESP_OK_CAPSET;
 		return true;
