@@ -1,0 +1,44 @@
+um/arm64: syscall_rollback() restores the first argument, which seccomp's SIGSYS handlers read
+
+diff -ru a/arch/arm64/um/asm/syscall.h b/arch/arm64/um/asm/syscall.h
+--- a/arch/arm64/um/asm/syscall.h	2026-12-22 19:29:26.825274888 +0000
++++ b/arch/arm64/um/asm/syscall.h	2026-12-22 19:29:26.810444656 +0000
+@@ -2,6 +2,21 @@
+ #ifndef _ASM_UM_ARM64_SYSCALL_H
+ #define _ASM_UM_ARM64_SYSCALL_H
+ 
++#include <linux/sched.h>
++#include <sysdep/ptrace.h>
++
++/*
++ * The first argument and the result share x0, which handle_syscall() has set
++ * to -ENOSYS by now.  The SIGSYS handlers of seccomp sandboxes (Chromium's)
++ * read the arguments from the registers.
++ */
++static inline void syscall_rollback(struct task_struct *task,
++				    struct pt_regs *regs)
++{
++	UPT_X(&regs->regs, 0) = UPT_ORIG_X0(&regs->regs);
++}
++#define syscall_rollback syscall_rollback
++
+ #include <asm/syscall-generic.h>
+ #include <uapi/linux/audit.h>
+ 
+diff -ru a/arch/um/include/asm/syscall-generic.h b/arch/um/include/asm/syscall-generic.h
+--- a/arch/um/include/asm/syscall-generic.h	2026-12-22 19:29:26.806064843 +0000
++++ b/arch/um/include/asm/syscall-generic.h	2026-12-22 19:29:26.790499252 +0000
+@@ -26,11 +26,13 @@
+ 	PT_REGS_SYSCALL_NR(regs) = nr;
+ }
+ 
++#ifndef syscall_rollback
+ static inline void syscall_rollback(struct task_struct *task,
+ 				    struct pt_regs *regs)
+ {
+ 	/* do nothing */
+ }
++#endif
+ 
+ static inline long syscall_get_error(struct task_struct *task,
+ 				     struct pt_regs *regs)
