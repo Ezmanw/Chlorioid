@@ -54,6 +54,7 @@ struct input_dev {
 	bool live;		/* the guest's driver has started the queue */
 	struct event ring[RING];
 	unsigned int head, tail;
+	int notch[2];		/* scrolling not yet a full notch */
 	struct { int id, x, y; } contact[INPUT_CONTACTS];
 	int next_id;
 };
@@ -92,6 +93,13 @@ static void set_string(struct input_config *c, const char *s)
 	memcpy(c->u.bytes, s, c->size);
 }
 
+static const struct { const char *name, *serial, *log; } about[INPUT_KINDS] = {
+	[INPUT_TOUCH] = { "Kernarium Touchscreen", "kernarium-touch-0", "touchscreen" },
+	[INPUT_KEYS] = { "Kernarium Keyboard", "kernarium-keyboard-0", "side keys" },
+	[INPUT_KEYBOARD] = { "Chlorioid Keyboard", "chlorioid-keyboard-0", "keyboard" },
+	[INPUT_MOUSE] = { "Chlorioid Mouse", "chlorioid-mouse-0", "mouse" },
+};
+
 static int get_config(VuDev *dev, uint8_t *config, uint32_t len)
 {
 	struct input_dev *d = (struct input_dev *)dev;
@@ -101,15 +109,15 @@ static int get_config(VuDev *dev, uint8_t *config, uint32_t len)
 
 	switch (d->select) {
 	case CFG_NAME:
-		set_string(&c, touch ? "Kernarium Touchscreen" : "Kernarium Keyboard");
+		set_string(&c, about[d->kind].name);
 		break;
 	case CFG_SERIAL:
-		set_string(&c, touch ? "kernarium-touch-0" : "kernarium-keyboard-0");
+		set_string(&c, about[d->kind].serial);
 		break;
 	case CFG_IDS:
 		c.u.ids[0] = BUS_VIRTUAL;
 		c.u.ids[1] = 0x1af4;
-		c.u.ids[2] = touch ? 1 : 2;
+		c.u.ids[2] = d->kind + 1;
 		c.u.ids[3] = 1;
 		c.size = sizeof(c.u.ids);
 		break;
@@ -127,7 +135,20 @@ static int get_config(VuDev *dev, uint8_t *config, uint32_t len)
 			};
 			for (i = 0; i < sizeof(axes); i++)
 				set_bit(&c, axes[i]);
-		} else if (!touch && d->subsel == EV_KEY) {
+		} else if (d->kind == INPUT_KEYBOARD && d->subsel == EV_KEY) {
+			for (i = KEY_ESC; i <= KEY_MICMUTE; i++)
+				set_bit(&c, i);
+		} else if (d->kind == INPUT_MOUSE && d->subsel == EV_KEY) {
+			for (i = BTN_LEFT; i <= BTN_EXTRA; i++)
+				set_bit(&c, i);
+		} else if (d->kind == INPUT_MOUSE && d->subsel == EV_REL) {
+			static const uint8_t axes[] = {
+				REL_X, REL_Y, REL_WHEEL, REL_HWHEEL,
+				REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES,
+			};
+			for (i = 0; i < sizeof(axes); i++)
+				set_bit(&c, axes[i]);
+		} else if (d->kind == INPUT_KEYS && d->subsel == EV_KEY) {
 			for (i = 0; i < sizeof(side_keys) / sizeof(side_keys[0]); i++)
 				set_bit(&c, side_keys[i]);
 		}
@@ -229,7 +250,7 @@ static void queue_started(VuDev *dev, int q, bool started)
 		d->head = d->tail = 0;
 		pthread_mutex_unlock(&d->lock);
 		if (started)
-			logf_("input: %s ready", d->kind == INPUT_TOUCH ? "touchscreen" : "side keys");
+			logf_("input: %s ready", about[d->kind].log);
 	}
 }
 
@@ -474,11 +495,57 @@ void input_touch(int slot, int x, int y, enum touch_action action)
 
 void input_key(int code, int pressed)
 {
-	struct input_dev *d = begin(INPUT_KEYS);
+	struct input_dev *d = begin(INPUT_KEYBOARD);
+
+	if (!d && !(d = begin(INPUT_KEYS)))
+		return;
+	put(d, EV_KEY, code, !!pressed);
+	put(d, EV_SYN, SYN_REPORT, 0);
+	end(d);
+}
+
+void input_mouse(int dx, int dy)
+{
+	struct input_dev *d = dx || dy ? begin(INPUT_MOUSE) : NULL;
+
+	if (!d)
+		return;
+	if (dx)
+		put(d, EV_REL, REL_X, dx);
+	if (dy)
+		put(d, EV_REL, REL_Y, dy);
+	put(d, EV_SYN, SYN_REPORT, 0);
+	end(d);
+}
+
+void input_button(int code, int pressed)
+{
+	struct input_dev *d = code >= BTN_LEFT && code <= BTN_EXTRA ? begin(INPUT_MOUSE) : NULL;
 
 	if (!d)
 		return;
 	put(d, EV_KEY, code, !!pressed);
+	put(d, EV_SYN, SYN_REPORT, 0);
+	end(d);
+}
+
+void input_scroll(int dx120, int dy120)
+{
+	static const int hi[2] = { REL_HWHEEL_HI_RES, REL_WHEEL_HI_RES }, lo[2] = { REL_HWHEEL, REL_WHEEL };
+	int v[2] = { dx120, dy120 }, i;
+	struct input_dev *d = dx120 || dy120 ? begin(INPUT_MOUSE) : NULL;
+
+	if (!d)
+		return;
+	for (i = 0; i < 2; i++) {
+		if (!v[i])
+			continue;
+		put(d, EV_REL, hi[i], v[i]);
+		d->notch[i] += v[i];
+		if (d->notch[i] / 120)
+			put(d, EV_REL, lo[i], d->notch[i] / 120);
+		d->notch[i] %= 120;
+	}
 	put(d, EV_SYN, SYN_REPORT, 0);
 	end(d);
 }

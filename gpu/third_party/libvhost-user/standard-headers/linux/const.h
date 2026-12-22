@@ -1,3 +1,6 @@
+#ifdef __ANDROID__	/* the NDK already has it */
+#include <linux/const.h>
+#else
 /* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 /* const.h: Macros for dealing with constants.  */
 
@@ -69,3 +72,4 @@
 })
 
 #endif /* _LINUX_CONST_H */
+#endif

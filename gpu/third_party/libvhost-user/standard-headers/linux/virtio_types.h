@@ -1,3 +1,6 @@
+#ifdef __ANDROID__	/* the NDK already has it */
+#include <linux/virtio_types.h>
+#else
 #ifndef _LINUX_VIRTIO_TYPES_H
 #define _LINUX_VIRTIO_TYPES_H
 /* Type definitions for virtio implementations.
@@ -44,3 +47,4 @@ typedef uint32_t  __virtio32;
 typedef uint64_t  __virtio64;
 
 #endif /* _LINUX_VIRTIO_TYPES_H */
+#endif

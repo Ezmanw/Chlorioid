@@ -1,3 +1,6 @@
+#ifdef __ANDROID__	/* the NDK already has it */
+#include <linux/virtio_config.h>
+#else
 #ifndef _LINUX_VIRTIO_CONFIG_H
 #define _LINUX_VIRTIO_CONFIG_H
 /* This header, excluding the #ifdef __KERNEL__ part, is BSD licensed so
@@ -119,3 +122,4 @@
 #define VIRTIO_F_ADMIN_VQ		41
 
 #endif /* _LINUX_VIRTIO_CONFIG_H */
+#endif

@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -101,7 +102,17 @@ static struct gpu_state {
 	bool quit;
 	unsigned long frames;
 	unsigned long scanout_changes;
+	uint32_t events;		/* VIRTIO_GPU_EVENT_*, until the guest clears them */
+	uint32_t mm_w, mm_h;
 } G;
+
+/* The next size of the display, handed to the serving thread */
+static struct {
+	pthread_mutex_t lock;
+	int wake[2];
+	bool set;
+	uint32_t w, h, mm_w, mm_h;
+} resize = { PTHREAD_MUTEX_INITIALIZER, { -1, -1 }, false, 0, 0, 0, 0 };
 
 static int allow_3d = 1;
 
@@ -502,8 +513,12 @@ static uint32_t make_edid(uint8_t *e)
 	static const uint8_t chroma[10] = { 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54 };
 	uint8_t *d;
 
-	if (mm)
+	if (G.mm_w && G.mm_h) {
+		wmm = G.mm_w;
+		hmm = G.mm_h;
+	} else if (mm) {
 		sscanf(mm, "%u,%u", &wmm, &hmm);
+	}
 	if (!wmm || !hmm) {	/* assume ~460 dpi */
 		wmm = w * 254 / 4600;
 		hmm = h * 254 / 4600;
@@ -1434,14 +1449,46 @@ reply:
 	}
 }
 
+static void cursor_image(struct virtio_gpu_update_cursor *c)
+{
+	struct gpu_resource *r = c->resource_id ? res_get(c->resource_id) : NULL;
+
+	if (!G.sink || !G.sink->cursor)
+		return;
+	if (!r) {
+		G.sink->cursor(G.sink->ctx, NULL, 0, 0, 0, 0);
+		return;
+	}
+#ifdef SODIOID_VIRGL
+	if (G.virgl) {
+		uint32_t w = 0, h = 0;
+		void *p = virgl_renderer_get_cursor_data(r->id, &w, &h);
+
+		if (p)
+			G.sink->cursor(G.sink->ctx, p, w, h, c->hot_x, c->hot_y);
+		free(p);
+		return;
+	}
+#endif
+	if (r->pixels)
+		G.sink->cursor(G.sink->ctx, r->pixels, r->width, r->height, c->hot_x, c->hot_y);
+}
+
 static void handle_cursor(VuDev *dev, int qidx)
 {
 	VuVirtq *vq = vu_get_queue(dev, qidx);
 	VuVirtqElement *elem;
 	bool pushed = false;
 
-	/* No hardware cursor (Android uses touch); just complete them. */
 	while ((elem = vu_queue_pop(dev, vq, sizeof(*elem)))) {
+		struct virtio_gpu_update_cursor c = { 0 };
+
+		if (sg_to_buf(elem->out_sg, elem->out_num, &c, sizeof(c)) == sizeof(c)) {
+			if (c.hdr.type == VIRTIO_GPU_CMD_UPDATE_CURSOR)
+				cursor_image(&c);
+			if (G.sink && G.sink->cursor_at)
+				G.sink->cursor_at(G.sink->ctx, (int32_t)c.pos.x, (int32_t)c.pos.y);
+		}
 		vu_queue_push(dev, vq, elem, 0);
 		free(elem);
 		pushed = true;
@@ -1504,6 +1551,7 @@ static int gpu_process_msg(VuDev *dev, VhostUserMsg *vmsg, int *do_reply)
 static int gpu_get_config(VuDev *dev, uint8_t *config, uint32_t len)
 {
 	struct virtio_gpu_config c = {
+		.events_read = G.events,
 		.num_scanouts = 1,
 #ifdef SODIOID_VIRGL
 		.num_capsets = G.virgl ? NR_CAPSETS : 0,
@@ -1518,7 +1566,13 @@ static int gpu_get_config(VuDev *dev, uint8_t *config, uint32_t len)
 static int gpu_set_config(VuDev *dev, const uint8_t *data, uint32_t offset,
 			  uint32_t size, uint32_t flags)
 {
-	return 0;	/* events_clear: no events are ever raised */
+	uint32_t v;
+
+	if (offset == offsetof(struct virtio_gpu_config, events_clear) && size == sizeof(v)) {
+		memcpy(&v, data, sizeof(v));
+		G.events &= ~v;
+	}
+	return 0;
 }
 
 static void gpu_queue_started(VuDev *dev, int qidx, bool started)
@@ -1602,6 +1656,44 @@ int gpu_listen(const char *path)
 	return fd;
 }
 
+void gpu_set_size(uint32_t width, uint32_t height, uint32_t mm_w, uint32_t mm_h)
+{
+	pthread_mutex_lock(&resize.lock);
+	resize.w = width;
+	resize.h = height;
+	resize.mm_w = mm_w;
+	resize.mm_h = mm_h;
+	resize.set = true;
+	if (resize.wake[1] >= 0 && write(resize.wake[1], "", 1) < 0) {
+		/* full: it is awake already */
+	}
+	pthread_mutex_unlock(&resize.lock);
+}
+
+/* tell: let the guest know; false before it has started */
+static void take_size(bool tell)
+{
+	char b[64];
+
+	pthread_mutex_lock(&resize.lock);
+	while (read(resize.wake[0], b, sizeof(b)) > 0)
+		;
+	if (resize.set && (G.width != resize.w || G.height != resize.h)) {
+		G.width = resize.w;
+		G.height = resize.h;
+		G.mm_w = resize.mm_w;
+		G.mm_h = resize.mm_h;
+		if (tell) {
+			G.events |= VIRTIO_GPU_EVENT_DISPLAY;
+			if (G.dev.backend_fd >= 0)
+				vu_config_change_msg(&G.dev);
+		}
+		logf_("display is now %ux%u", G.width, G.height);
+	}
+	resize.set = false;
+	pthread_mutex_unlock(&resize.lock);
+}
+
 int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 	      const struct gpu_sink *sink)
 {
@@ -1611,6 +1703,11 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 	G.sink = sink;
 	G.width = width;
 	G.height = height;
+	pthread_mutex_lock(&resize.lock);
+	resize.set = false;		/* meant for the previous guest */
+	if (resize.wake[0] < 0 && pipe2(resize.wake, O_NONBLOCK | O_CLOEXEC))
+		resize.wake[0] = resize.wake[1] = -1;
+	pthread_mutex_unlock(&resize.lock);
 	G.res = calloc(GPU_MAX_RESOURCES, sizeof(*G.res));
 	if (!G.res)
 		return -ENOMEM;
@@ -1626,6 +1723,7 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 	if (conn < 0)
 		return -errno;
 	G.conn = conn;
+	take_size(false);
 	logf_("kernel connected (display %ux%u, %s)", width, height,
 	      G.virgl ? "3D" : "2D only");
 	if (!vu_init(&G.dev, 2, conn, gpu_panic, NULL, set_watch, remove_watch,
@@ -1635,8 +1733,8 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 	}
 
 	while (!G.quit) {
-		struct pollfd pfd[GPU_MAX_WATCHES + 2];
-		int n = 0, shown = -1;
+		struct pollfd pfd[GPU_MAX_WATCHES + 3];
+		int n = 0, shown = -1, sized;
 
 		pfd[n++] = (struct pollfd){ conn, POLLIN, 0 };
 		for (i = 0; i < G.nr_watches; i++)
@@ -1647,6 +1745,8 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 			pfd[n++] = (struct pollfd){ present_fd(), POLLIN, 0 };
 		}
 #endif
+		sized = n;
+		pfd[n++] = (struct pollfd){ resize.wake[0], POLLIN, 0 };
 		/* While fences are outstanding, poll the renderer every ms. */
 		if (poll(pfd, n, G.nr_pending ? 1 : -1) < 0) {
 			if (errno == EINTR)
@@ -1678,8 +1778,10 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 			}
 		}
 #endif
+		if (pfd[sized].revents & POLLIN)
+			take_size(true);
 		for (i = 1; i < n; i++) {
-			if (i != shown && (pfd[i].revents & POLLIN)) {
+			if (i != shown && i != sized && (pfd[i].revents & POLLIN)) {
 				int k;
 
 				for (k = 0; k < G.nr_watches; k++) {

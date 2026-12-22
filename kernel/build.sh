@@ -14,7 +14,16 @@ if [ ! -d "$WORK/linux-$VER" ]; then
 fi
 K="make -C $WORK/linux-$VER O=$WORK/build ARCH=um SUBARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
 # PRODUCT=android builds the Android guest kernel (binder, SELinux, virtio-gpu...)
-$K arm64_${PRODUCT:+${PRODUCT}_}defconfig
+# PRODUCT=desktop builds the one for Linux distributions: the Android kernel's
+# devices with configs/desktop.config on top
+if [ "${PRODUCT:-}" = desktop ]; then
+	$K arm64_android_defconfig
+	(cd "$WORK/linux-$VER" && scripts/kconfig/merge_config.sh -m -O "$WORK/build" \
+		"$WORK/build/.config" "$OLDPWD/configs/desktop.config" >/dev/null)
+	$K olddefconfig
+else
+	$K arm64_${PRODUCT:+${PRODUCT}_}defconfig
+fi
 $K -j"$(nproc)" linux
 cp "$WORK/build/linux" out/linux
 cp "$WORK/build/arch/um/kernel/skas/stub_exe" out/stub_exe

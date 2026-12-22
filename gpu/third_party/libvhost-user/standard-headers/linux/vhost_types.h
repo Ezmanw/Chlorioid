@@ -1,3 +1,6 @@
+#ifdef __ANDROID__	/* the NDK already has it */
+#include <linux/vhost_types.h>
+#else
 /* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 #ifndef _LINUX_VHOST_TYPES_H
 #define _LINUX_VHOST_TYPES_H
@@ -198,4 +201,5 @@ struct vhost_vdpa_iova_range {
 /* IOTLB don't flush memory mapping across device reset */
 #define VHOST_BACKEND_F_IOTLB_PERSIST  0x8
 
+#endif
 #endif

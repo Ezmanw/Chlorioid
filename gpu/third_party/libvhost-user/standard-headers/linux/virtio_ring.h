@@ -1,3 +1,10 @@
+#ifdef __ANDROID__	/* the NDK already has it */
+#include <linux/virtio_ring.h>
+static inline int vring_need_event(__u16 event_idx, __u16 new_idx, __u16 old)
+{
+	return (__u16)(new_idx - event_idx - 1) < (__u16)(new_idx - old);
+}
+#else
 #ifndef _LINUX_VIRTIO_RING_H
 #define _LINUX_VIRTIO_RING_H
 
@@ -247,3 +254,4 @@ struct vring_packed_desc {
 };
 
 #endif /* _LINUX_VIRTIO_RING_H */
+#endif

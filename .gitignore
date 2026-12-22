@@ -1,0 +1,7 @@
+kernel/work/
+kernel/out/
+gpu/out/
+gpu/sodioid-*
+rig/root/
+rig/init
+rig/*.gz
