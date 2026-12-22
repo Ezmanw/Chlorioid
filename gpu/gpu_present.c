@@ -81,7 +81,9 @@ static struct {
 	bool on, quit;
 	/* what the log reports now and then */
 	unsigned int shown, skipped, busy;
-	int64_t since, waited, copied;
+	int64_t since, waited, copied, worst;
+	volatile int64_t gl;	/* spent running the guest's OpenGL, by another thread */
+	volatile bool often;
 	/* frames stay on the GPU; cleared for good by whichever thread finds that it does not work */
 	volatile bool share;
 	bool share_up, tried;
@@ -95,6 +97,9 @@ static int64_t now_us(void)
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return t.tv_sec * 1000000LL + t.tv_nsec / 1000;
 }
+
+void present_often(bool on) { P.often = on; }
+void present_worked(int64_t us) { P.gl += us; }
 
 static struct slot *oldest(uint64_t after)
 {
@@ -122,15 +127,16 @@ static void release(struct slot *s)
 static void report(void)
 {
 	int64_t now = now_us();
-	char m[200];
+	char m[300];
 
-	if (P.shown < 300)
+	if (P.often ? now - P.since < 1000000 : P.shown < 300)
 		return;
-	snprintf(m, sizeof(m), "screen: %u frames in %.1f s, %u skipped, %u waited for a buffer; per frame: GPU %.1f ms, %s %.1f ms",
-		 P.shown, (now - P.since) / 1e6, P.skipped, P.busy, P.waited / 1e3 / P.shown, P.share ? "hand over (all on the GPU)" : "copy by the CPU", P.copied / 1e3 / P.shown);
+	snprintf(m, sizeof(m), "screen: %u frames in %.1f s, %u skipped, %u waited for a buffer; per frame: GPU %.1f ms (most %.1f), %s %.1f ms; OpenGL took %d %% of the time",
+		 P.shown, (now - P.since) / 1e6, P.skipped, P.busy, P.waited / 1e3 / P.shown, P.worst / 1e3, P.share ? "hand over (all on the GPU)" : "copy by the CPU", P.copied / 1e3 / P.shown,
+		 (int)(P.gl * 100 / (now - P.since + 1)));
 	P.ops.log(m);
 	P.shown = P.skipped = P.busy = 0;
-	P.waited = P.copied = 0;
+	P.waited = P.copied = P.worst = P.gl = 0;
 	P.since = now;
 }
 
@@ -269,6 +275,8 @@ static void *present_thread(void *unused)
 					s->w, s->h, s->flip ? -(int32_t)(s->w * 4) : (int32_t)(s->w * 4), s->fmt);
 		P.copied += now_us() - t1;
 		P.waited += t1 - t0;
+		if (t1 - t0 > P.worst)
+			P.worst = t1 - t0;
 		release(s);
 		P.shown++;
 		report();

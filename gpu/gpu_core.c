@@ -1331,7 +1331,7 @@ static void respond(VuVirtqElement *elem, void *resp, size_t len)
 	free(elem);
 }
 
-static void handle_ctrl(VuDev *dev, int qidx)
+static void run_ctrl(VuDev *dev, int qidx)
 {
 	VuVirtq *vq = vu_get_queue(dev, qidx);
 	VuVirtqElement *elem;
@@ -1484,6 +1484,20 @@ static void cursor_image(struct virtio_gpu_update_cursor *c)
 #endif
 	if (r->pixels)
 		G.sink->cursor(G.sink->ctx, r->pixels, r->width, r->height, c->hot_x, c->hot_y);
+}
+
+static void handle_ctrl(VuDev *dev, int qidx)
+{
+#ifdef SODIOID_VIRGL
+	struct timespec a, b;
+
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	run_ctrl(dev, qidx);
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	present_worked((b.tv_sec - a.tv_sec) * 1000000LL + (b.tv_nsec - a.tv_nsec) / 1000);
+#else
+	run_ctrl(dev, qidx);
+#endif
 }
 
 static void handle_cursor(VuDev *dev, int qidx)

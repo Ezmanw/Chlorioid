@@ -26,6 +26,10 @@ void present_stop(void);
 bool present_queue(unsigned int tex, uint32_t w, uint32_t h, bool bgra, bool flip,
 		   uint32_t virtio_fmt, bool *busy);
 int present_fd(void);
+/* Report to the log every second, not every 300 frames */
+void present_often(bool on);
+/* The guest's OpenGL has kept its thread for so long, for the report */
+void present_worked(int64_t us);
 void present_ack(void);
 
 #endif
