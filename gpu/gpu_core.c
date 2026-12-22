@@ -103,7 +103,7 @@ static struct gpu_state {
 	unsigned long frames;
 	unsigned long scanout_changes;
 	uint32_t events;		/* VIRTIO_GPU_EVENT_*, until the guest clears them */
-	uint32_t mm_w, mm_h;
+	uint32_t mm_w, mm_h, hz;
 	/* The guest reads the size, resizes and only then clears the event: with it
 	 * goes any later one, so it has to be told again. */
 	uint32_t size_gen, info_gen, edid_gen;	/* sizes so far, and which the guest knows */
@@ -115,8 +115,8 @@ static struct {
 	pthread_mutex_t lock;
 	int wake[2];
 	bool set;
-	uint32_t w, h, mm_w, mm_h;
-} resize = { PTHREAD_MUTEX_INITIALIZER, { -1, -1 }, false, 0, 0, 0, 0 };
+	uint32_t w, h, mm_w, mm_h, hz;
+} resize = { PTHREAD_MUTEX_INITIALIZER, { -1, -1 }, false, 0, 0, 0, 0, 0 };
 
 static int allow_3d = 1, allow_share = 1;
 
@@ -508,7 +508,8 @@ static uint32_t cmd_flush(struct virtio_gpu_resource_flush *c)
 	return VIRTIO_GPU_RESP_OK_NODATA;
 }
 
-/* An EDID 1.4 block for the one scanout: the phone's resolution at 60 Hz and
+/* An EDID 1.4 block for the one scanout: the phone's resolution, how
+ * often a second it can show a new picture (60 unless gpu_set_refresh() says else) and
  * its real physical size (SODIOID_DISPLAY_MM="w,h" from the app), so Android's
  * display stack (drm_hwcomposer, SurfaceFlinger) can identify and size it. */
 static uint32_t make_edid(uint8_t *e)
@@ -543,7 +544,10 @@ static uint32_t make_edid(uint8_t *e)
 	for (i = 38; i < 54; i++)
 		e[i] = 1;			/* no standard timings */
 	d = e + 54;				/* detailed timing */
-	clk = (uint32_t)((uint64_t)(w + hb) * (h + vb) * 60 / 10000);
+	/* in 10 kHz, and 16 bits have to do: slower for a very large screen */
+	clk = (uint32_t)((uint64_t)(w + hb) * (h + vb) * (G.hz ? G.hz : 60) / 10000);
+	if (clk > 65535)
+		clk = 65535;
 	d[0] = clk & 0xff; d[1] = clk >> 8;
 	d[2] = w & 0xff; d[3] = hb & 0xff; d[4] = (w >> 8) << 4 | hb >> 8;
 	d[5] = h & 0xff; d[6] = vb & 0xff; d[7] = (h >> 8) << 4 | vb >> 8;
@@ -1704,6 +1708,16 @@ void gpu_set_size(uint32_t width, uint32_t height, uint32_t mm_w, uint32_t mm_h)
 	pthread_mutex_unlock(&resize.lock);
 }
 
+void gpu_set_refresh(uint32_t hz)
+{
+	pthread_mutex_lock(&resize.lock);
+	resize.hz = hz;
+	if (resize.wake[1] >= 0 && write(resize.wake[1], "", 1) < 0) {
+		/* full: it is awake already */
+	}
+	pthread_mutex_unlock(&resize.lock);
+}
+
 /* tell: let the guest know; false before it has started */
 static void take_size(bool tell)
 {
@@ -1712,6 +1726,12 @@ static void take_size(bool tell)
 	pthread_mutex_lock(&resize.lock);
 	while (read(resize.wake[0], b, sizeof(b)) > 0)
 		;
+	if (resize.hz && G.hz != resize.hz) {
+		G.hz = resize.hz;
+		G.size_gen++;
+		G.tell_again = true;
+		logf_("display is now at %u Hz", G.hz);
+	}
 	if (resize.set && (G.width != resize.w || G.height != resize.h ||
 			   G.mm_w != resize.mm_w || G.mm_h != resize.mm_h)) {
 		G.width = resize.w;

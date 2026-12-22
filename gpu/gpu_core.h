@@ -42,4 +42,7 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
  * plugged in (the guest's desktop follows). mm: physical size, 0 if unknown. */
 void gpu_set_size(uint32_t width, uint32_t height, uint32_t mm_w, uint32_t mm_h);
 
+/* How many pictures a second the guest may make for its display; any time. */
+void gpu_set_refresh(uint32_t hz);
+
 #endif

@@ -12,22 +12,26 @@ if [ ! -d "$WORK/linux-$VER" ]; then
 	tar -C "$WORK" -xf "$WORK/linux.tar.xz"
 	for p in patches/*.patch; do patch -d "$WORK/linux-$VER" -p1 < "$p"; done
 fi
-K="make -C $WORK/linux-$VER O=$WORK/build ARCH=um SUBARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
-# PRODUCT=android builds the Android guest kernel (binder, SELinux, virtio-gpu...)
-# PRODUCT=desktop builds the one for Linux distributions: the Android kernel's
-# devices with configs/desktop.config on top
-if [ "${PRODUCT:-}" = desktop ]; then
+# PRODUCT=desktop: for Linux distributions. PRODUCT=android: for Android (binder,
+# SELinux, BTF; needs pahole). Both are the Android kernel's devices with
+# configs/$PRODUCT.config on top, and each is built in a folder of its own.
+PRODUCT=${PRODUCT:-}
+B=$WORK/build${PRODUCT:+-$PRODUCT}
+out=out/linux; [ "$PRODUCT" != android ] || out=out/linux-android
+K="make -C $WORK/linux-$VER O=$B ARCH=um SUBARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
+if [ -f "configs/$PRODUCT.config" ]; then
 	$K arm64_android_defconfig
-	(cd "$WORK/linux-$VER" && scripts/kconfig/merge_config.sh -m -O "$WORK/build" \
-		"$WORK/build/.config" "$OLDPWD/configs/desktop.config" >/dev/null)
+	(cd "$WORK/linux-$VER" && scripts/kconfig/merge_config.sh -m -O "$B" \
+		"$B/.config" "$OLDPWD/configs/$PRODUCT.config" >/dev/null)
 	$K olddefconfig
 else
 	$K arm64_${PRODUCT:+${PRODUCT}_}defconfig
 fi
 $K -j"$(nproc)" linux
-cp "$WORK/build/linux" out/linux
-cp "$WORK/build/arch/um/kernel/skas/stub_exe" out/stub_exe
-aarch64-linux-gnu-strip out/linux
+cp "$B/linux" $out
+stub=out/stub_exe; [ "$PRODUCT" != android ] || stub=$stub-android
+cp "$B/arch/um/kernel/skas/stub_exe" $stub
+aarch64-linux-gnu-strip $out
 # Android app seccomp blocks glibc startup syscalls (rseq, set_robust_list)
-python3 tools/android-syscall-fixup.py out/linux
+python3 tools/android-syscall-fixup.py $out
 ls -la out

@@ -503,9 +503,16 @@ void input_touch(int slot, int x, int y, enum touch_action action)
 
 void input_key(int code, int pressed)
 {
-	struct input_dev *d = begin(INPUT_KEYBOARD);
+	struct input_dev *d = NULL;
+	bool side = false;
+	size_t i;
 
-	if (!d && !(d = begin(INPUT_KEYS)))
+	/* Android wants the phone's own keys on a device of their own */
+	for (i = 0; i < sizeof(side_keys) / sizeof(*side_keys); i++)
+		side = side || side_keys[i] == code;
+	if (side)
+		d = begin(INPUT_KEYS);
+	if (!d && !(d = begin(INPUT_KEYBOARD)) && !(d = begin(INPUT_KEYS)))
 		return;
 	put(d, EV_KEY, code, !!pressed);
 	put(d, EV_SYN, SYN_REPORT, 0);
