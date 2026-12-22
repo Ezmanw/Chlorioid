@@ -104,6 +104,10 @@ static struct gpu_state {
 	unsigned long scanout_changes;
 	uint32_t events;		/* VIRTIO_GPU_EVENT_*, until the guest clears them */
 	uint32_t mm_w, mm_h;
+	/* The guest reads the size, resizes and only then clears the event: with it
+	 * goes any later one, so it has to be told again. */
+	uint32_t size_gen, info_gen, edid_gen;	/* sizes so far, and which the guest knows */
+	bool has_edid, tell_again;
 } G;
 
 /* The next size of the display, handed to the serving thread */
@@ -1357,12 +1361,15 @@ static void handle_ctrl(VuDev *dev, int qidx)
 		case VIRTIO_GPU_CMD_GET_EDID:
 			memset(&resp.edid, 0, sizeof(resp.edid));
 			resp.edid.hdr.type = VIRTIO_GPU_RESP_OK_EDID;
+			G.edid_gen = G.size_gen;
+			G.has_edid = true;
 			resp.edid.size = make_edid(resp.edid.edid);
 			resp_len = sizeof(resp.edid);
 			type = resp.edid.hdr.type;
 			break;
 		case VIRTIO_GPU_CMD_GET_DISPLAY_INFO:
 			fill_display_info(&resp.info);
+			G.info_gen = G.size_gen;
 			resp_len = sizeof(resp.info);
 			type = resp.info.hdr.type;
 			break;
@@ -1571,6 +1578,14 @@ static int gpu_set_config(VuDev *dev, const uint8_t *data, uint32_t offset,
 	if (offset == offsetof(struct virtio_gpu_config, events_clear) && size == sizeof(v)) {
 		memcpy(&v, data, sizeof(v));
 		G.events &= ~v;
+		/* Not from here: the guest waits for the answer to this very write */
+		if ((v & VIRTIO_GPU_EVENT_DISPLAY) &&
+		    (G.info_gen != G.size_gen || (G.has_edid && G.edid_gen != G.size_gen))) {
+			G.tell_again = true;
+			if (write(resize.wake[1], "", 1) < 0) {
+				/* full: it is awake already */
+			}
+		}
 	}
 	return 0;
 }
@@ -1678,18 +1693,22 @@ static void take_size(bool tell)
 	pthread_mutex_lock(&resize.lock);
 	while (read(resize.wake[0], b, sizeof(b)) > 0)
 		;
-	if (resize.set && (G.width != resize.w || G.height != resize.h)) {
+	if (resize.set && (G.width != resize.w || G.height != resize.h ||
+			   G.mm_w != resize.mm_w || G.mm_h != resize.mm_h)) {
 		G.width = resize.w;
 		G.height = resize.h;
 		G.mm_w = resize.mm_w;
 		G.mm_h = resize.mm_h;
-		if (tell) {
-			G.events |= VIRTIO_GPU_EVENT_DISPLAY;
-			if (G.dev.backend_fd >= 0)
-				vu_config_change_msg(&G.dev);
-		}
+		G.size_gen++;
+		G.tell_again = true;
 		logf_("display is now %ux%u", G.width, G.height);
 	}
+	if (tell && G.tell_again) {
+		G.events |= VIRTIO_GPU_EVENT_DISPLAY;
+		if (G.dev.backend_fd >= 0)
+			vu_config_change_msg(&G.dev);
+	}
+	G.tell_again = false;
 	resize.set = false;
 	pthread_mutex_unlock(&resize.lock);
 }
@@ -1704,7 +1723,6 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 	G.width = width;
 	G.height = height;
 	pthread_mutex_lock(&resize.lock);
-	resize.set = false;		/* meant for the previous guest */
 	if (resize.wake[0] < 0 && pipe2(resize.wake, O_NONBLOCK | O_CLOEXEC))
 		resize.wake[0] = resize.wake[1] = -1;
 	pthread_mutex_unlock(&resize.lock);
