@@ -1,0 +1,115 @@
+um/arm64: keep the instruction caches in step with reused pages; hide features whose state is not saved
+
+--- a/arch/arm64/um/os-Linux/Makefile	2026-12-22 20:20:19.250171140 +0000
++++ b/arch/arm64/um/os-Linux/Makefile	2026-12-22 20:20:19.269216962 +0000
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0
+ 
+-obj-y = registers.o mcontext.o hwcap.o
++obj-y = registers.o mcontext.o hwcap.o icache.o
+ 
+ USER_OBJS := $(obj-y)
+ 
+--- a/arch/arm64/um/os-Linux/hwcap.c	2026-12-22 20:20:19.247928486 +0000
++++ b/arch/arm64/um/os-Linux/hwcap.c	2026-12-22 20:20:19.268889582 +0000
+@@ -1,24 +1,30 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <sys/auxv.h>
+ 
++#define BITS(from, to) ((~0UL >> (63 - (to))) & (~0UL << (from)))
++
+ /*
+  * Guest userspace executes natively on the host CPU, so advertise the
+- * host's features, minus those whose state UML does not context switch
+- * (SVE/SME/MTE register state is not saved for guest tasks yet).
++ * host's features, minus those whose state UML does not context switch:
++ * SVE, SME, MTE, GCS, POE, and FPMR with the FP8 instructions it controls.
+  */
+ unsigned long os_host_hwcap(int which)
+ {
+ 	unsigned long v = getauxval(which ? AT_HWCAP2 : AT_HWCAP);
+ 
+-	if (!which) {
+-		v &= ~((1UL << 22) |	/* HWCAP_SVE */
+-		       (1UL << 30) |	/* HWCAP_PACA: keys are disabled in guests */
+-		       (1UL << 31));	/* HWCAP_PACG */
+-	} else {
+-		v &= ~((1UL << 1) |	/* HWCAP2_SVE2 */
+-		       (1UL << 17) |	/* HWCAP2_BTI: UML mmap has no PROT_BTI */
+-		       (1UL << 18) |	/* HWCAP2_MTE */
+-		       (1UL << 23));	/* HWCAP2_SME */
+-	}
++	if (!which)
++		v &= ~(BITS(22, 22) |	/* SVE */
++		       BITS(30, 32) |	/* PACA, PACG: keys are disabled in guests; GCS */
++		       BITS(35, 63));	/* FP8, SVE, SME and what is not known yet */
++	else
++		v &= ~(BITS(1, 6) |	/* SVE2 and its extensions */
++		       BITS(9, 12) |	/* SVE */
++		       BITS(17, 18) |	/* BTI: UML mmap has no PROT_BTI; MTE */
++		       BITS(22, 30) |	/* MTE3, SME */
++		       BITS(33, 33) |	/* SVE_EBF16 */
++		       BITS(36, 42) |	/* SVE2P1, SME */
++		       BITS(45, 45) |	/* SVE_B16B16 */
++		       BITS(48, 48) |	/* FPMR */
++		       BITS(51, 63));	/* FP8, SME, POE */
+ 	return v;
+ }
+--- a/arch/arm64/um/os-Linux/icache.c	1970-01-01 00:00:00.000000000 +0000
++++ b/arch/arm64/um/os-Linux/icache.c	2026-12-22 20:20:19.269467576 +0000
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <os.h>
++
++/*
++ * The host cleans a page of our physical memory once, when it is first mapped
++ * executable, and cannot know that the guest has since filled it with other
++ * code.  Do what arm64's __sync_icache_dcache() does, by the kernel's mapping
++ * of the page: the instruction caches are physically tagged.
++ */
++void os_sync_icache(void *addr, unsigned long len)
++{
++	unsigned long a = (unsigned long)addr, end = a + len, p, line, ctr;
++
++	asm volatile("mrs %0, ctr_el0" : "=r" (ctr));
++	if (!(ctr & (1UL << 28))) {		/* IDC */
++		line = 4UL << (ctr >> 16 & 15);
++		for (p = a & ~(line - 1); p < end; p += line)
++			asm volatile("dc cvau, %0" : : "r" (p) : "memory");
++	}
++	asm volatile("dsb ish" : : : "memory");
++	if (!(ctr & (1UL << 29))) {		/* DIC */
++		line = 4UL << (ctr & 15);
++		for (p = a & ~(line - 1); p < end; p += line)
++			asm volatile("ic ivau, %0" : : "r" (p) : "memory");
++		asm volatile("dsb ish" : : : "memory");
++	}
++	/* Guest tasks return from the host's kernel before they run it */
++	asm volatile("isb" : : : "memory");
++}
+--- a/arch/um/include/shared/os.h	2026-12-22 20:20:19.254344460 +0000
++++ b/arch/um/include/shared/os.h	2026-12-22 20:20:19.269718295 +0000
+@@ -185,6 +185,11 @@
+ /* start_up.c */
+ extern void os_early_checks(void);
+ extern unsigned long os_host_hwcap(int which);
++#ifdef __aarch64__
++extern void os_sync_icache(void *addr, unsigned long len);
++#else
++static inline void os_sync_icache(void *addr, unsigned long len) { }
++#endif
+ extern unsigned long os_mc_pc(void *mc);
+ extern unsigned long os_mc_lr(void *mc);
+ extern void os_check_bugs(void);
+--- a/arch/um/kernel/tlb.c	2026-12-22 20:20:19.252405625 +0000
++++ b/arch/um/kernel/tlb.c	2026-12-22 20:20:19.269936354 +0000
+@@ -88,6 +88,9 @@
+ 			       (w ? UM_PROT_WRITE : 0) |
+ 			       (x ? UM_PROT_EXEC : 0);
+ 
++			if (x && ops->mm_idp && pfn_valid(PHYS_PFN(phys)))	/* not the kernel's own mappings */
++				os_sync_icache(__va(phys), PAGE_SIZE);
++
+ 			ret = ops->mmap(ops->mm_idp, addr, PAGE_SIZE,
+ 					prot, fd, offset);
+ 		} else

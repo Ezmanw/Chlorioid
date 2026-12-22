@@ -54,6 +54,8 @@ struct input_dev {
 	bool live;		/* the guest's driver has started the queue */
 	struct event ring[RING];
 	unsigned int head, tail;
+	unsigned int buttons;	/* of the pointer */
+	int px, py;
 	int notch[2];		/* scrolling not yet a full notch */
 	struct { int id, x, y; } contact[INPUT_CONTACTS];
 	int next_id;
@@ -98,6 +100,7 @@ static const struct { const char *name, *serial, *log; } about[INPUT_KINDS] = {
 	[INPUT_KEYS] = { "Kernarium Keyboard", "kernarium-keyboard-0", "side keys" },
 	[INPUT_KEYBOARD] = { "Chlorioid Keyboard", "chlorioid-keyboard-0", "keyboard" },
 	[INPUT_MOUSE] = { "Chlorioid Mouse", "chlorioid-mouse-0", "mouse" },
+	[INPUT_POINTER] = { "Chlorioid Pointer", "chlorioid-pointer-0", "pointer" },
 };
 
 static int get_config(VuDev *dev, uint8_t *config, uint32_t len)
@@ -138,7 +141,10 @@ static int get_config(VuDev *dev, uint8_t *config, uint32_t len)
 		} else if (d->kind == INPUT_KEYBOARD && d->subsel == EV_KEY) {
 			for (i = KEY_ESC; i <= KEY_MICMUTE; i++)
 				set_bit(&c, i);
-		} else if (d->kind == INPUT_MOUSE && d->subsel == EV_KEY) {
+		} else if (d->kind == INPUT_POINTER && d->subsel == EV_ABS) {
+			set_bit(&c, ABS_X);
+			set_bit(&c, ABS_Y);
+		} else if ((d->kind == INPUT_MOUSE || d->kind == INPUT_POINTER) && d->subsel == EV_KEY) {
 			for (i = BTN_LEFT; i <= BTN_EXTRA; i++)
 				set_bit(&c, i);
 		} else if (d->kind == INPUT_MOUSE && d->subsel == EV_REL) {
@@ -154,7 +160,7 @@ static int get_config(VuDev *dev, uint8_t *config, uint32_t len)
 		}
 		break;
 	case CFG_ABS:
-		if (!touch)
+		if (!touch && !(d->kind == INPUT_POINTER && d->subsel <= ABS_Y))
 			break;
 		c.size = sizeof(c.u.abs);
 		switch (d->subsel) {
@@ -248,6 +254,8 @@ static void queue_started(VuDev *dev, int q, bool started)
 		pthread_mutex_lock(&d->lock);
 		d->live = started;
 		d->head = d->tail = 0;
+		d->buttons = 0;
+		d->px = d->py = -1;
 		pthread_mutex_unlock(&d->lock);
 		if (started)
 			logf_("input: %s ready", about[d->kind].log);
@@ -515,6 +523,34 @@ void input_mouse(int dx, int dy)
 	if (dy)
 		put(d, EV_REL, REL_Y, dy);
 	put(d, EV_SYN, SYN_REPORT, 0);
+	end(d);
+}
+
+void input_pointer(int x, int y, unsigned int buttons)
+{
+	struct input_dev *d = begin(INPUT_POINTER);
+	unsigned int changed;
+	int i;
+
+	if (!d)
+		return;
+	x = clamp(x);
+	y = clamp(y);
+	buttons &= (1u << (BTN_EXTRA - BTN_LEFT + 1)) - 1;
+	changed = buttons ^ d->buttons;
+	if (x != d->px || y != d->py) {
+		put(d, EV_ABS, ABS_X, x);
+		put(d, EV_ABS, ABS_Y, y);
+	}
+	/* One report: a click cannot overtake the move that led to it */
+	for (i = 0; changed >> i; i++)
+		if (changed >> i & 1)
+			put(d, EV_KEY, BTN_LEFT + i, buttons >> i & 1);
+	if (changed || x != d->px || y != d->py)
+		put(d, EV_SYN, SYN_REPORT, 0);
+	d->px = x;
+	d->py = y;
+	d->buttons = buttons;
 	end(d);
 }
 
