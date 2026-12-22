@@ -14,6 +14,7 @@
 
 #include "gpu_core.h"
 #include "input_core.h"
+#include "vsock_core.h"
 #include "standard-headers/linux/virtio_gpu.h"
 
 #define TAG "SodioidGpu"
@@ -184,4 +185,21 @@ JNIEXPORT void JNICALL
 Java_dev_sodioid_Gpu_nativeKey(JNIEnv *env, jclass cls, jint code, jboolean pressed)
 {
 	input_key(code, pressed);
+}
+
+/* The channel to the guest's services. Returns 0 or -errno. */
+JNIEXPORT jint JNICALL
+Java_dev_sodioid_Gpu_nativeStartVsock(JNIEnv *env, jclass cls, jstring path)
+{
+	const char *p = (*env)->GetStringUTFChars(env, path, NULL);
+	int r = vsock_start(p, input_log);
+
+	(*env)->ReleaseStringUTFChars(env, path, p);
+	return r;
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_sodioid_Gpu_nativeVsockConnect(JNIEnv *env, jclass cls, jint port)
+{
+	return vsock_connect(port);
 }
