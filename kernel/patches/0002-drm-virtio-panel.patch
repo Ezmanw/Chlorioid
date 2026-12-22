@@ -1,7 +1,7 @@
-drm/virtio: virtio_gpu.panel=1 presents the display as a built-in one
+drm/virtio: virtio_gpu.panel=1 presents the display as a built-in one; tell desktops that it can change size
 
 --- a/drivers/gpu/drm/virtio/virtgpu_display.c	2026-12-22 12:33:01.412604329 +0000
-+++ b/drivers/gpu/drm/virtio/virtgpu_display.c	2026-12-22 12:33:01.413998904 +0000
++++ b/drivers/gpu/drm/virtio/virtgpu_display.c	2026-12-22 18:00:26.352763151 +0000
 @@ -35,6 +35,11 @@
  
  #include "virtgpu_drv.h"
@@ -14,7 +14,15 @@ drm/virtio: virtio_gpu.panel=1 presents the display as a built-in one
  #define XRES_MIN    32
  #define YRES_MIN    32
  
-@@ -276,7 +281,8 @@
+@@ -257,6 +262,7 @@
+ 	struct drm_encoder *encoder = &output->enc;
+ 	struct drm_crtc *crtc = &output->crtc;
+ 	struct drm_plane *primary, *cursor;
++	struct drm_property *resizes;
+ 
+ 	output->index = index;
+ 	if (index == 0) {
+@@ -276,8 +282,14 @@
  	drm_crtc_helper_add(crtc, &virtio_gpu_crtc_helper_funcs);
  
  	drm_connector_init(dev, connector, &virtio_gpu_connector_funcs,
@@ -22,5 +30,11 @@ drm/virtio: virtio_gpu.panel=1 presents the display as a built-in one
 +			   virtio_gpu_panel ? DRM_MODE_CONNECTOR_DSI :
 +					      DRM_MODE_CONNECTOR_VIRTUAL);
  	drm_connector_helper_add(connector, &virtio_gpu_conn_helper_funcs);
++	/* As qxl and vmwgfx: desktops then take the new preferred mode when the size changes */
++	resizes = drm_property_create_range(dev, DRM_MODE_PROP_IMMUTABLE,
++					    "hotplug_mode_update", 0, 1);
++	if (resizes)
++		drm_object_attach_property(&connector->base, resizes, 1);
  	if (vgdev->has_edid)
  		drm_connector_attach_edid_property(connector);
+ 
