@@ -99,7 +99,7 @@ static void report(void)
 	int64_t now = now_us();
 	char m[200];
 
-	if (P.shown < 600)
+	if (P.shown < 300)
 		return;
 	snprintf(m, sizeof(m), "screen: %u frames in %.1f s, %u skipped, %u waited for a buffer; per frame: GPU %.1f ms, copy %.1f ms",
 		 P.shown, (now - P.since) / 1e6, P.skipped, P.busy, P.waited / 1e3 / P.shown, P.copied / 1e3 / P.shown);
