@@ -33,7 +33,8 @@ struct hdr {
 } __attribute__((packed));
 
 struct conn {
-	bool used, open, ask, credit, told_shut, eof, last;
+	bool used, open, ask, credit, eof, gone, last;
+	uint32_t told;		/* SHUT_* bits the guest has been sent */
 	int fd;			/* our end of the socket pair */
 	uint32_t port, local;
 	uint32_t peer_alloc, peer_fwd, sent;	/* host to guest credit */
@@ -128,7 +129,7 @@ static void flush_out(struct conn *c)
 			return;
 		if (n <= 0) {	/* the reader is gone: discard */
 			n = c->out_len;
-			c->eof = true;
+			c->eof = c->gone = true;
 		}
 		c->fwd += n;
 		c->out_len -= n;
@@ -202,6 +203,7 @@ static void pump(void)
 	for (int i = 0; i < MAX_CONNS; i++) {
 		struct conn *c = &V.conn[i];
 		struct hdr h;
+		uint32_t shut;
 
 		if (!__atomic_load_n(&c->used, __ATOMIC_ACQUIRE))
 			continue;
@@ -225,11 +227,13 @@ static void pump(void)
 				break;
 			any = true;
 		}
-		if (c->eof && c->open && !c->told_shut) {
-			h = packet(c, OP_SHUTDOWN, SHUT_RCV_BIT | SHUT_SEND_BIT);
+		/* Our program may stop sending and still wait for the answer */
+		shut = (c->eof ? SHUT_SEND_BIT : 0) | (c->gone ? SHUT_RCV_BIT : 0);
+		if (c->open && shut != c->told) {
+			h = packet(c, OP_SHUTDOWN, shut);
 			if (!to_guest(c, &h, false))
 				break;
-			c->told_shut = true;
+			c->told = shut;
 			any = true;
 		}
 	}
