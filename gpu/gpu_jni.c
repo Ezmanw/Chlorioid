@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "gpu_core.h"
+#include "input_core.h"
 #include "standard-headers/linux/virtio_gpu.h"
 
 #define TAG "SodioidGpu"
@@ -151,4 +152,36 @@ JNIEXPORT jlong JNICALL
 Java_dev_sodioid_Gpu_nativeFrames(JNIEnv *env, jclass cls)
 {
 	return (jlong)frames;
+}
+
+static void input_log(const char *msg)
+{
+	sink_log(NULL, msg);
+}
+
+/* Listen for the touchscreen and side keys. Returns 0 or -errno. */
+JNIEXPORT jint JNICALL
+Java_dev_sodioid_Gpu_nativeStartInput(JNIEnv *env, jclass cls, jstring touch, jstring keys)
+{
+	const char *t = (*env)->GetStringUTFChars(env, touch, NULL);
+	const char *k = (*env)->GetStringUTFChars(env, keys, NULL);
+	int r = input_start(INPUT_TOUCH, t, input_log);
+
+	if (!r)
+		r = input_start(INPUT_KEYS, k, input_log);
+	(*env)->ReleaseStringUTFChars(env, touch, t);
+	(*env)->ReleaseStringUTFChars(env, keys, k);
+	return r;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_sodioid_Gpu_nativeTouch(JNIEnv *env, jclass cls, jint slot, jint x, jint y, jint action)
+{
+	input_touch(slot, x, y, action);
+}
+
+JNIEXPORT void JNICALL
+Java_dev_sodioid_Gpu_nativeKey(JNIEnv *env, jclass cls, jint code, jboolean pressed)
+{
+	input_key(code, pressed);
 }
