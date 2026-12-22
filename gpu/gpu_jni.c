@@ -15,6 +15,7 @@
 #include "gpu_core.h"
 #include "input_core.h"
 #include "vsock_core.h"
+#include "net_core.h"
 #include "standard-headers/linux/virtio_gpu.h"
 
 #define TAG "SodioidGpu"
@@ -193,6 +194,17 @@ Java_dev_sodioid_Gpu_nativeStartVsock(JNIEnv *env, jclass cls, jstring path)
 {
 	const char *p = (*env)->GetStringUTFChars(env, path, NULL);
 	int r = vsock_start(p, input_log);
+
+	(*env)->ReleaseStringUTFChars(env, path, p);
+	return r;
+}
+
+/* The guest's network card. Returns 0 or -errno. */
+JNIEXPORT jint JNICALL
+Java_dev_sodioid_Gpu_nativeStartNet(JNIEnv *env, jclass cls, jstring path)
+{
+	const char *p = (*env)->GetStringUTFChars(env, path, NULL);
+	int r = net_start(p, input_log);
 
 	(*env)->ReleaseStringUTFChars(env, path, p);
 	return r;

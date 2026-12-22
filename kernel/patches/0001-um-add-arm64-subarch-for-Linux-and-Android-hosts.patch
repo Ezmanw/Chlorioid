@@ -2451,10 +2451,10 @@ index 721b652ff..aa4e1bfdc 100644
  LINK-$(CONFIG_LD_SCRIPT_DYN) += -no-pie
 diff --git a/arch/um/configs/arm64_android_defconfig b/arch/um/configs/arm64_android_defconfig
 new file mode 100644
-index 000000000..9f2913c20
+index 000000000..f7ba7da63
 --- /dev/null
 +++ b/arch/um/configs/arm64_android_defconfig
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,551 @@
 +# --- Kernarium shared UML base policy (Darwin-specific options removed) ---
 +CONFIG_BINFMT_ELF=y
 +CONFIG_BINFMT_MISC=y
@@ -2603,7 +2603,6 @@ index 000000000..9f2913c20
 +# CONFIG_IP_PNP_DHCP is not set
 +CONFIG_VETH=y
 +CONFIG_DUMMY=y
-+CONFIG_MACVLAN=y
 +CONFIG_VSOCKETS=y
 +CONFIG_VSOCKETS_LOOPBACK=y
 +CONFIG_VIRTIO_VSOCKETS=y
@@ -2929,7 +2928,6 @@ index 000000000..9f2913c20
 +CONFIG_NET_ACT_POLICE=y
 +CONFIG_IFB=y
 +# CONFIG_IP6_NF_NAT is not set
-+CONFIG_VIRT_WIFI=y
 +CONFIG_AUDIT=y
 +CONFIG_AUDITSYSCALL=y
 +CONFIG_SECURITY_NETWORK=y
@@ -3001,6 +2999,13 @@ index 000000000..9f2913c20
 +CONFIG_DRM_VIRTIO_GPU_STANDARD_FORMATS=y
 +CONFIG_SMP=y
 +CONFIG_NR_CPUS=8
++CONFIG_VIRTIO_NET=y
++CONFIG_MACVLAN=y
++CONFIG_CFG80211=y
++CONFIG_VIRT_WIFI=y
++CONFIG_CFG80211_CERTIFICATION_ONUS=y
++CONFIG_RFKILL=y
++# CONFIG_CFG80211_REQUIRE_SIGNED_REGDB is not set
 diff --git a/arch/um/configs/arm64_defconfig b/arch/um/configs/arm64_defconfig
 new file mode 100644
 index 000000000..2a4d47b8f
@@ -3706,10 +3711,10 @@ index de7867ae2..e9ac07d73 100644
  error_free:
  	kfree(vu_dev);
 diff --git a/arch/um/include/asm/Kbuild b/arch/um/include/asm/Kbuild
-index 9be3ee2e3..2a1629ba8 100644
+index 9be3ee2e3..737c49c66 100644
 --- a/arch/um/include/asm/Kbuild
 +++ b/arch/um/include/asm/Kbuild
-@@ -5,7 +5,6 @@ generic-y += device.h
+@@ -5,11 +5,9 @@ generic-y += device.h
  generic-y += dma-mapping.h
  generic-y += emergency-restart.h
  generic-y += exec.h
@@ -3717,6 +3722,10 @@ index 9be3ee2e3..2a1629ba8 100644
  generic-y += ftrace.h
  generic-y += hw_irq.h
  generic-y += irq_regs.h
+-generic-y += irq_work.h
+ generic-y += kdebug.h
+ generic-y += mcs_spinlock.h
+ generic-y += mmiowb.h
 diff --git a/arch/um/include/asm/cpufeature.h b/arch/um/include/asm/cpufeature.h
 index 4354f6984..2fe73324a 100644
 --- a/arch/um/include/asm/cpufeature.h
@@ -3815,6 +3824,23 @@ index 52e2c3626..8de71752a 100644
 +}
 +
  #endif /* __ASM_UM_HARDIRQ_H */
+diff --git a/arch/um/include/asm/irq_work.h b/arch/um/include/asm/irq_work.h
+new file mode 100644
+index 000000000..4f6a19d6e
+--- /dev/null
++++ b/arch/um/include/asm/irq_work.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_IRQ_WORK_H
++#define __UM_IRQ_WORK_H
++
++/* With SMP a CPU can send itself an IPI; otherwise the next tick runs the work */
++static inline bool arch_irq_work_has_interrupt(void)
++{
++	return IS_ENABLED(CONFIG_SMP);
++}
++
++#endif
 diff --git a/arch/um/include/asm/irqflags.h b/arch/um/include/asm/irqflags.h
 index 1e69ef5bc..31e49e089 100644
 --- a/arch/um/include/asm/irqflags.h
@@ -5590,10 +5616,10 @@ index 198269e38..bff3cf505 100644
  EXPORT_SYMBOL(futex_atomic_cmpxchg_inatomic);
 diff --git a/arch/um/kernel/smp.c b/arch/um/kernel/smp.c
 new file mode 100644
-index 000000000..7a2f0e9ac
+index 000000000..d21cbd083
 --- /dev/null
 +++ b/arch/um/kernel/smp.c
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,259 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright (C) 2025 Ant Group
@@ -5613,6 +5639,7 @@ index 000000000..7a2f0e9ac
 +#include <linux/hardirq.h>
 +#include <linux/smp.h>
 +#include <linux/smp-internal.h>
++#include <linux/irq_work.h>
 +#include <init.h>
 +#include <kern.h>
 +#include <os.h>
@@ -5624,6 +5651,7 @@ index 000000000..7a2f0e9ac
 +	UML_IPI_CALL_SINGLE,
 +	UML_IPI_CALL,
 +	UML_IPI_STOP,
++	UML_IPI_IRQ_WORK,
 +};
 +
 +void arch_smp_send_reschedule(int cpu)
@@ -5644,6 +5672,15 @@ index 000000000..7a2f0e9ac
 +		os_send_ipi(cpu, UML_IPI_CALL);
 +}
 +
++/*
++ * BPF maps, among others, refill their per-CPU caches from irq_work. Left to
++ * the next tick (10 ms) a burst of map updates runs the cache dry: -ENOMEM.
++ */
++void arch_irq_work_raise(void)
++{
++	os_send_ipi(smp_processor_id(), UML_IPI_IRQ_WORK);
++}
++
 +void smp_send_stop(void)
 +{
 +	int cpu, me = smp_processor_id();
@@ -5662,7 +5699,8 @@ index 000000000..7a2f0e9ac
 +
 +	irq_enter();
 +
-+	if (current->mm)
++	/* irq_work comes from this CPU itself: no userspace to interrupt */
++	if (current->mm && vector != UML_IPI_IRQ_WORK)
 +		os_alarm_process(current->mm->context.id.pid);
 +
 +	switch (vector) {
@@ -5679,6 +5717,10 @@ index 000000000..7a2f0e9ac
 +	case UML_IPI_CALL:
 +		inc_irq_stat(irq_call_count);
 +		generic_smp_call_function_interrupt();
++		break;
++
++	case UML_IPI_IRQ_WORK:
++		irq_work_run();
 +		break;
 +
 +	case UML_IPI_STOP:
@@ -7121,10 +7163,10 @@ index 0bc10cd4c..66b0b0ea8 100644
  }
 diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
 new file mode 100644
-index 000000000..ebeaaa4db
+index 000000000..e375260c9
 --- /dev/null
 +++ b/arch/um/os-Linux/smp.c
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,149 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright (C) 2025 Ant Group
@@ -7221,8 +7263,17 @@ index 000000000..ebeaaa4db
 +
 +int os_send_ipi(int cpu, int vector)
 +{
-+	if (__atomic_fetch_or(&ipi_pending[cpu], 1UL << vector, __ATOMIC_SEQ_CST))
-+		return 0;	/* a signal is on its way */
++	unsigned long bit = 1UL << vector;
++	unsigned long old = __atomic_fetch_or(&ipi_pending[cpu], bit, __ATOMIC_SEQ_CST);
++
++	/*
++	 * Anything pending means a signal is on its way, but its sender may lose
++	 * its CPU before sending it. A CPU interrupting itself expects it now.
++	 */
++	if ((old & bit) || (old && cpu != __curr_cpu))
++		return 0;
++	if (!cpu_threads[cpu])
++		return 0;	/* early boot: os_init_smp() sends it */
 +	return pthread_kill(cpu_threads[cpu], IPI_SIGNAL);
 +}
 +
@@ -7262,6 +7313,8 @@ index 000000000..ebeaaa4db
 +		panic("%s: sigaction failed, errno = %d", __func__, errno);
 +
 +	cpu_threads[0] = pthread_self();
++	if (__atomic_load_n(&ipi_pending[0], __ATOMIC_SEQ_CST))
++		pthread_kill(cpu_threads[0], IPI_SIGNAL);
 +}
 diff --git a/arch/um/os-Linux/start_up.c b/arch/um/os-Linux/start_up.c
 index a827c2e01..f0547cd30 100644
