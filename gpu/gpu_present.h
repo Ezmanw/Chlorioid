@@ -13,6 +13,7 @@ struct present_ops {
 	void (*free_ctx)(void *ctx);
 	bool (*make_current)(void *ctx);	/* NULL: none */
 	void (*log)(const char *msg);
+	const char *share;	/* NULL: no; else a file that says a try is under way */
 };
 
 /* On the GPU thread. false: not available, read frames back the slow way. */

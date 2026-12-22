@@ -118,7 +118,9 @@ static struct {
 	uint32_t w, h, mm_w, mm_h;
 } resize = { PTHREAD_MUTEX_INITIALIZER, { -1, -1 }, false, 0, 0, 0, 0 };
 
-static int allow_3d = 1;
+static int allow_3d = 1, allow_share = 1;
+
+void gpu_allow_share(int allow) { allow_share = allow; }
 
 void gpu_allow_3d(int allow)
 {
@@ -999,12 +1001,15 @@ static bool virgl_start(void)
 	      flags & VIRGL_RENDERER_VENUS ? "on" : "off");
 	if (egl_desktop && !getenv("SODIOID_SLOW_PRESENT")) {
 		void *h = dlopen(mesa_egl_lib(), RTLD_NOW | RTLD_LOCAL);
+		static char share_guard[320];
 		struct present_ops ops = {
 			.proc = h ? (void *(*)(const char *))dlsym(h, "eglGetProcAddress") : NULL,
 			.new_ctx = new_present_ctx, .free_ctx = free_present_ctx,
 			.make_current = present_current, .log = present_log,
+			.share = allow_share && gpu_dir[0] ? share_guard : NULL,
 		};
 
+		snprintf(share_guard, sizeof(share_guard), "%s/gpu-share.try", gpu_dir);
 		if (!ops.proc || !present_start(&ops, G.sink))
 			logf_("screen: frames are read back the slow way");
 		virgl_renderer_force_ctx_0();

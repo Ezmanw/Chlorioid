@@ -6,12 +6,17 @@
  * few buffers in its own time, and a second thread waits and shows it.
  */
 #include <pthread.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
 #include "gpu_present.h"
+#ifdef SODIOID_SHARE
+#include "gpu_share.h"
+#endif
 
 #define SLOTS 3
 
@@ -37,6 +42,19 @@ enum { PIXEL_PACK = 0x88EB, READ_FB = 0x8CA8, COLOR0 = 0x8CE0, TEX2D = 0x0DE1, F
        RGBA = 0x1908, BGRA = 0x80E1, UBYTE = 0x1401, SYNC_COMPLETE = 0x9117,
        TIMEOUT = 0x911B, MAP_READ = 1, MAP_PERSISTENT = 0x40, MAP_COHERENT = 0x80, CLIENT_STORAGE = 0x200 };
 
+#ifdef SODIOID_SHARE
+/* GL_EXT_memory_object_fd: buffers in memory from elsewhere */
+#define SHARE_FUNCS \
+	F(void, CreateMemoryObjectsEXT, (int, unsigned *)) F(void, DeleteMemoryObjectsEXT, (int, const unsigned *)) \
+	F(void, ImportMemoryFdEXT, (unsigned, uint64_t, unsigned, int)) \
+	F(void, BufferStorageMemEXT, (unsigned, intptr_t, unsigned, uint64_t)) \
+	F(void, BufferSubData, (unsigned, intptr_t, intptr_t, const void *)) F(void, Finish, (void))
+#define F(r, n, a) static r (*gl##n) a;
+SHARE_FUNCS
+#undef F
+enum { HANDLE_OPAQUE_FD = 0x9586 };
+#endif
+
 struct slot {
 	unsigned int pbo;
 	void *ptr, *sync;
@@ -44,6 +62,9 @@ struct slot {
 	uint32_t w, h, fmt;
 	bool flip;
 	uint64_t seq;		/* 0: free */
+#ifdef SODIOID_SHARE
+	struct share_buf shared;	/* the pbo's memory, if ptr is set */
+#endif
 };
 
 static struct {
@@ -61,6 +82,10 @@ static struct {
 	/* what the log reports now and then */
 	unsigned int shown, skipped, busy;
 	int64_t since, waited, copied;
+	/* frames stay on the GPU; cleared for good by whichever thread finds that it does not work */
+	volatile bool share;
+	bool share_up, tried;
+	char guard[300];
 } P = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER, .efd = -1 };
 
 static int64_t now_us(void)
@@ -101,12 +126,114 @@ static void report(void)
 
 	if (P.shown < 300)
 		return;
-	snprintf(m, sizeof(m), "screen: %u frames in %.1f s, %u skipped, %u waited for a buffer; per frame: GPU %.1f ms, copy %.1f ms",
-		 P.shown, (now - P.since) / 1e6, P.skipped, P.busy, P.waited / 1e3 / P.shown, P.copied / 1e3 / P.shown);
+	snprintf(m, sizeof(m), "screen: %u frames in %.1f s, %u skipped, %u waited for a buffer; per frame: GPU %.1f ms, %s %.1f ms",
+		 P.shown, (now - P.since) / 1e6, P.skipped, P.busy, P.waited / 1e3 / P.shown, P.share ? "hand over (all on the GPU)" : "copy by the CPU", P.copied / 1e3 / P.shown);
 	P.ops.log(m);
 	P.shown = P.skipped = P.busy = 0;
 	P.waited = P.copied = 0;
 	P.since = now;
+}
+
+static void drop(struct slot *s)
+{
+	if (s->pbo)
+		glDeleteBuffers(1, &s->pbo);
+	s->pbo = 0;
+	s->ptr = NULL;
+	s->size = 0;
+#ifdef SODIOID_SHARE
+	if (s->shared.ptr) {
+		glFinish();		/* the driver may still hold on to it */
+		share_free(&s->shared);
+	}
+#endif
+}
+
+#ifdef SODIOID_SHARE
+/* A file that exists while something new is tried: still there at the next
+ * start, it took the app down. */
+static void guard(bool on)
+{
+	if (!on) {
+		unlink(P.guard);
+	} else {
+		int fd = open(P.guard, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+
+		if (fd >= 0) {
+			fsync(fd);
+			close(fd);
+		}
+	}
+	P.tried = !on;
+}
+
+/* The slot's buffer in memory that Vulkan can copy from */
+static bool slot_shared(struct slot *s, size_t size)
+{
+	static const uint32_t mark[4] = { 0x12345678, 0x9abcdef0, 0x0f1e2d3c, 0x4b5a6978 };
+	size_t room = (size + 65535) & ~(size_t)65535, last = (size - sizeof(mark)) & ~(size_t)15;
+	unsigned int mem = 0;
+	int fd = -1;
+
+	if (!P.tried)
+		guard(true);
+	if (!share_alloc(&s->shared, room, &fd))
+		return false;
+	while (glGetError())
+		;
+	glCreateMemoryObjectsEXT(1, &mem);
+	glImportMemoryFdEXT(mem, s->shared.alloc, HANDLE_OPAQUE_FD, fd);
+	glGenBuffers(1, &s->pbo);
+	glBindBuffer(PIXEL_PACK, s->pbo);
+	glBufferStorageMemEXT(PIXEL_PACK, (intptr_t)room, mem, 0);
+	/* Is it really the same memory? */
+	glBufferSubData(PIXEL_PACK, 0, sizeof(mark), mark);
+	glBufferSubData(PIXEL_PACK, (intptr_t)last, sizeof(mark), mark);
+	glFinish();
+	glBindBuffer(PIXEL_PACK, 0);
+	glDeleteMemoryObjectsEXT(1, &mem);
+	if (glGetError() || memcmp(s->shared.ptr, mark, sizeof(mark)) || memcmp((char *)s->shared.ptr + last, mark, sizeof(mark))) {
+		P.ops.log("screen: not kept on the GPU: OpenGL and Vulkan do not see the same memory");
+		drop(s);
+		return false;
+	}
+	s->ptr = s->shared.ptr;
+	s->size = size;
+	return true;
+}
+#endif
+
+/* On the present thread, with the frame finished */
+static bool show_shared(struct slot *s)
+{
+#ifdef SODIOID_SHARE
+	static uint32_t w, h;
+	static int fine;
+	int i;
+	void *img;
+
+	if (!P.share || !s->shared.ptr)
+		return false;
+	if (w != s->w || h != s->h) {
+		guard(true);
+		fine = 0;
+	}
+	img = share_copy(&s->shared, s->w, s->h, &i);
+	if (!img || !P.sink->present_gpu(P.sink->ctx, img, i, s->ptr, s->w, s->h, s->flip, s->fmt)) {
+		P.share = false;
+		P.ops.log("screen: frames go through the CPU");
+	} else if (w != s->w || h != s->h) {
+		P.ops.log("screen: frames stay on the GPU");
+		w = s->w;
+		h = s->h;
+	}
+	/* The first is certainly on the screen once the second was taken */
+	if (!P.tried && (!P.share || ++fine >= 2))
+		guard(false);
+	return P.share;
+#else
+	return false;
+#endif
 }
 
 static void *present_thread(void *unused)
@@ -137,8 +264,9 @@ static void *present_thread(void *unused)
 		while (glClientWaitSync(s->sync, 0, 100000000) == TIMEOUT && !P.quit)
 			;
 		t1 = now_us();
-		P.sink->present(P.sink->ctx, (char *)s->ptr + (s->flip ? (size_t)(s->h - 1) * s->w * 4 : 0),
-				s->w, s->h, s->flip ? -(int32_t)(s->w * 4) : (int32_t)(s->w * 4), s->fmt);
+		if (!show_shared(s))
+			P.sink->present(P.sink->ctx, (char *)s->ptr + (s->flip ? (size_t)(s->h - 1) * s->w * 4 : 0),
+					s->w, s->h, s->flip ? -(int32_t)(s->w * 4) : (int32_t)(s->w * 4), s->fmt);
 		P.copied += now_us() - t1;
 		P.waited += t1 - t0;
 		release(s);
@@ -165,6 +293,26 @@ bool present_start(const struct present_ops *ops, const struct gpu_sink *sink)
 	glGenFramebuffers(1, &P.fbo);
 	if (P.efd < 0)
 		P.efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	P.share = false;
+#ifdef SODIOID_SHARE
+	if (ops->share && sink->present_gpu) {
+		snprintf(P.guard, sizeof(P.guard), "%s", ops->share);
+		P.share = true;
+#define F(r, n, a) if (!(*(void **)&gl##n = ops->proc("gl" #n))) P.share = false;
+		SHARE_FUNCS
+#undef F
+		if (!P.share) {
+			ops->log("screen: not kept on the GPU: OpenGL cannot share memory");
+		} else if (!access(P.guard, F_OK)) {
+			ops->log("screen: not kept on the GPU: the app ended while trying that last time");
+			P.share = false;
+		} else {
+			guard(true);
+			P.share = P.share_up = share_start(ops->log);
+			guard(false);
+		}
+	}
+#endif
 	P.quit = false;
 	P.on = P.efd >= 0 && !pthread_create(&P.thread, NULL, present_thread, NULL);
 	return P.on;
@@ -184,9 +332,15 @@ void present_stop(void)
 		for (int i = 0; i < SLOTS; i++) {
 			if (P.s[i].sync)
 				glDeleteSync(P.s[i].sync);
-			if (P.s[i].pbo)
-				glDeleteBuffers(1, &P.s[i].pbo);
+			drop(&P.s[i]);
 		}
+#ifdef SODIOID_SHARE
+	if (P.share_up)
+		share_stop();
+	if (P.share_up && !P.tried)
+		guard(false);
+	P.share_up = false;
+#endif
 	memset(P.s, 0, sizeof(P.s));
 	P.ops.make_current(NULL);
 	P.ops.free_ctx(P.ctx);
@@ -225,9 +379,17 @@ bool present_queue(unsigned int tex, uint32_t w, uint32_t h, bool bgra, bool fli
 	}
 	if (!P.ops.make_current(P.ctx))
 		return false;
+#ifdef SODIOID_SHARE
+	if (s->size != size || (s->shared.ptr && !P.share)) {
+		drop(s);
+		if (P.share && !slot_shared(s, size)) {
+			P.share = false;
+			guard(false);
+		}
+	}
+#endif
 	if (s->size != size) {
-		if (s->pbo)
-			glDeleteBuffers(1, &s->pbo);
+		drop(s);
 		glGenBuffers(1, &s->pbo);
 		glBindBuffer(PIXEL_PACK, s->pbo);
 		glBufferStorage(PIXEL_PACK, size, NULL, MAP_READ | MAP_PERSISTENT | MAP_COHERENT | CLIENT_STORAGE);
