@@ -27,6 +27,7 @@
 #include "libvhost-user.h"
 #include "standard-headers/linux/virtio_gpu.h"
 #include "gpu_core.h"
+#include "gpu_present.h"
 
 #ifdef SODIOID_VIRGL
 #include <EGL/egl.h>
@@ -87,6 +88,7 @@ static struct gpu_state {
 	uint32_t scanout_res;		/* resource on scanout 0, 0 = disabled */
 	bool scanout_blob;
 	uint32_t scanout_w, scanout_h, scanout_fmt, scanout_stride, scanout_offset;
+	uint32_t late_flush;		/* a scanout to show once a buffer is free */
 	uint8_t *scan_buf;		/* readback buffer for 3D scanouts */
 	size_t scan_buf_size;
 	struct watch watches[GPU_MAX_WATCHES];
@@ -385,6 +387,29 @@ static uint8_t *scan_buf(size_t size)
 	return G.scan_buf;
 }
 
+#ifdef SODIOID_VIRGL
+/* Show a plain w x h texture without waiting for the GPU; false for any other */
+static bool scanout_queue(uint32_t id, uint32_t w, uint32_t h, uint32_t fmt)
+{
+	struct virgl_renderer_resource_info ri = { 0 };
+	bool bgra, busy, ok;
+
+	if (present_fd() < 0 || virgl_renderer_resource_get_info(id, &ri) || !ri.tex_id ||
+	    ri.width < w || ri.height != h || (G.scanout_blob && (G.scanout_offset || G.scanout_stride != ri.width * 4)))
+		return false;
+	bgra = ri.virgl_format == VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM || ri.virgl_format == VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
+	if (!bgra && ri.virgl_format != VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM &&
+	    ri.virgl_format != VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM)
+		return false;
+	ok = present_queue(ri.tex_id, w, h, bgra, ri.flags & 1 /* VIRGL_RESOURCE_Y_0_TOP */, fmt, &busy);
+	if (busy)
+		G.late_flush = id;
+	else
+		virgl_renderer_force_ctx_0();
+	return ok || busy;
+}
+#endif
+
 static uint32_t cmd_flush(struct virtio_gpu_resource_flush *c)
 {
 	struct gpu_resource *r = res_get(c->resource_id);
@@ -412,6 +437,8 @@ static uint32_t cmd_flush(struct virtio_gpu_resource_flush *c)
 				return VIRTIO_GPU_RESP_OK_NODATA;
 			}
 		}
+		if (scanout_queue(r->id, w, h, fmt))
+			return VIRTIO_GPU_RESP_OK_NODATA;
 		/* A scanout blob's host resource need not be a w x h RGBA texture:
 		 * the guest allocator may back it with a byte-wide (R8) texture or a
 		 * plain buffer.  Read its bytes in the resource's own layout and
@@ -910,6 +937,11 @@ static void virgl_log(enum virgl_log_level_flags level, const char *message, voi
 	logf_("%s", line);
 }
 
+static void *new_present_ctx(void);
+static void free_present_ctx(void *c);
+static bool present_current(void *c);
+static void present_log(const char *m);
+
 static bool virgl_start(void)
 {
 	/* As Kernarium: no USE_EXTERNAL_BLOB.  It makes vrend allocate shareable
@@ -946,8 +978,41 @@ static bool virgl_start(void)
 	      egl_desktop ? "desktop GL via Mesa Zink" : "Android GLES",
 	      E.QueryString(egl_dpy, EGL_VERSION),
 	      flags & VIRGL_RENDERER_VENUS ? "on" : "off");
+	if (egl_desktop && !getenv("SODIOID_SLOW_PRESENT")) {
+		void *h = dlopen(mesa_egl_lib(), RTLD_NOW | RTLD_LOCAL);
+		struct present_ops ops = {
+			.proc = h ? (void *(*)(const char *))dlsym(h, "eglGetProcAddress") : NULL,
+			.new_ctx = new_present_ctx, .free_ctx = free_present_ctx,
+			.make_current = present_current, .log = present_log,
+		};
+
+		if (!ops.proc || !present_start(&ops, G.sink))
+			logf_("screen: frames are read back the slow way");
+		virgl_renderer_force_ctx_0();
+	}
 	return true;
 }
+
+static void *new_present_ctx(void)
+{
+	static const EGLint attr[] = {
+		EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 4,
+		EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE,
+	};
+
+	E.BindAPI(EGL_OPENGL_API);
+	return E.CreateContext(egl_dpy, egl_cfg, egl_root, attr);
+}
+
+static void free_present_ctx(void *c) { E.DestroyContext(egl_dpy, c); }
+
+static bool present_current(void *c)
+{
+	E.BindAPI(EGL_OPENGL_API);	/* per thread */
+	return E.MakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, c ? c : EGL_NO_CONTEXT);
+}
+
+static void present_log(const char *m) { logf_("%s", m); }
 
 static const uint32_t capset_ids[] = {
 	VIRTIO_GPU_CAPSET_VIRGL, VIRTIO_GPU_CAPSET_VIRGL2, VIRTIO_GPU_CAPSET_VENUS,
@@ -1570,12 +1635,18 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 	}
 
 	while (!G.quit) {
-		struct pollfd pfd[GPU_MAX_WATCHES + 1];
-		int n = 0;
+		struct pollfd pfd[GPU_MAX_WATCHES + 2];
+		int n = 0, shown = -1;
 
 		pfd[n++] = (struct pollfd){ conn, POLLIN, 0 };
 		for (i = 0; i < G.nr_watches; i++)
 			pfd[n++] = (struct pollfd){ G.watches[i].fd, POLLIN, 0 };
+#ifdef SODIOID_VIRGL
+		if (present_fd() >= 0) {
+			shown = n;
+			pfd[n++] = (struct pollfd){ present_fd(), POLLIN, 0 };
+		}
+#endif
 		/* While fences are outstanding, poll the renderer every ms. */
 		if (poll(pfd, n, G.nr_pending ? 1 : -1) < 0) {
 			if (errno == EINTR)
@@ -1596,8 +1667,19 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 				break;
 			}
 		}
+#ifdef SODIOID_VIRGL
+		if (shown > 0 && (pfd[shown].revents & POLLIN)) {
+			present_ack();
+			if (G.late_flush) {
+				struct virtio_gpu_resource_flush f = { .resource_id = G.late_flush };
+
+				G.late_flush = 0;
+				cmd_flush(&f);
+			}
+		}
+#endif
 		for (i = 1; i < n; i++) {
-			if (pfd[i].revents & POLLIN) {
+			if (i != shown && (pfd[i].revents & POLLIN)) {
 				int k;
 
 				for (k = 0; k < G.nr_watches; k++) {
@@ -1610,6 +1692,9 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 			}
 		}
 	}
+#ifdef SODIOID_VIRGL
+	present_stop();
+#endif
 	logf_("served %lu frames", G.frames);
 	vu_deinit(&G.dev);
 	close(conn);

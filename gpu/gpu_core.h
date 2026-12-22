@@ -7,8 +7,9 @@
 /* Where finished frames go: a file writer in tests, the app's Surface on Android. */
 struct gpu_sink {
 	void *ctx;
+	/* May be called on another thread than gpu_serve()'s. stride < 0: the last row comes first */
 	void (*present)(void *ctx, const void *pixels, uint32_t width,
-			uint32_t height, uint32_t stride, uint32_t virtio_format);
+			uint32_t height, int32_t stride, uint32_t virtio_format);
 	void (*log)(void *ctx, const char *msg);
 };
 

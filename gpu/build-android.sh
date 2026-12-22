@@ -19,7 +19,7 @@ V=${VIRGL_PREFIX:-$PWD/out/virgl}
 $CC -shared -fPIC -O2 -D_GNU_SOURCE -DSODIOID_VIRGL -Wall -Wno-unused-parameter \
   -Ithird_party/shim -I$L -I$L/include -Ithird_party -I$S/glib -I$S/src -I$V/include -I$V/include/virgl \
   -Wl,-z,max-page-size=16384 \
-  -o out/libsodioidgpu.so gpu_core.c input_core.c vsock_core.c vdev.c net_core.c gpu_jni.c $L/libvhost-user.c out/slirp/*.o \
+  -o out/libsodioidgpu.so gpu_core.c gpu_present.c input_core.c vsock_core.c vdev.c net_core.c gpu_jni.c $L/libvhost-user.c out/slirp/*.o \
   $V/lib/libvirglrenderer.a $V/lib/libepoxy.a \
   -landroid -llog -lEGL -lGLESv2 -lnativewindow -ldl -lm
 echo built out/libsodioidgpu.so

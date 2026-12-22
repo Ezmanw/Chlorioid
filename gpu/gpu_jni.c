@@ -51,7 +51,7 @@ static void sink_log(void *ctx, const char *msg)
 }
 
 static void sink_present(void *ctx, const void *pixels, uint32_t w, uint32_t h,
-			 uint32_t stride, uint32_t fmt)
+			 int32_t stride, uint32_t fmt)
 {
 	ANativeWindow_Buffer buf;
 	bool bgr = fmt == VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM ||
@@ -70,7 +70,7 @@ static void sink_present(void *ctx, const void *pixels, uint32_t w, uint32_t h,
 		uint32_t ch = h < (uint32_t)buf.height ? h : (uint32_t)buf.height;
 
 		for (y = 0; y < ch; y++) {
-			const uint8_t *s = (const uint8_t *)pixels + (size_t)y * stride;
+			const uint8_t *s = (const uint8_t *)pixels + (ptrdiff_t)y * stride;
 			uint8_t *d = (uint8_t *)buf.bits + (size_t)y * buf.stride * 4;
 
 			if (!bgr) {

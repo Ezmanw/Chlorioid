@@ -4,6 +4,7 @@
  * <dir>/frame.ppm on each flush (the latest frame wins).
  * Usage: sodioid-gpu <socket> <width> <height> <outdir>
  */
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,7 +16,7 @@ static const char *outdir;
 static unsigned long frames;
 
 static void present(void *ctx, const void *pixels, uint32_t w, uint32_t h,
-		    uint32_t stride, uint32_t fmt)
+		    int32_t stride, uint32_t fmt)
 {
 	char path[512], tmp[520];
 	const unsigned char *p = pixels;
@@ -31,7 +32,7 @@ static void present(void *ctx, const void *pixels, uint32_t w, uint32_t h,
 	fprintf(f, "P6\n%u %u\n255\n", w, h);
 	for (y = 0; y < h; y++) {
 		for (x = 0; x < w; x++) {
-			const unsigned char *px = p + y * stride + x * 4;
+			const unsigned char *px = p + (ptrdiff_t)y * stride + x * 4;
 			unsigned char rgb[3];
 
 			/* B8G8R8X8/A8 (Linux fbdev default) vs R8G8B8X8/A8 */
