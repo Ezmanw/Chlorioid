@@ -1032,6 +1032,32 @@ static bool virgl_start(void)
 	return true;
 }
 
+/* The guest is gone. Its contexts and textures must not be there for the next
+ * one, which counts from 1 again and is served by another thread. */
+static void virgl_end(void)
+{
+	int i;
+
+	present_stop();
+	/* Nobody waits for these any more */
+	for (i = 0; i < G.nr_pending; i++)
+		free(G.pending[i].elem);
+	G.nr_pending = 0;
+	if (G.virgl) {
+		virgl_renderer_force_ctx_0();
+		virgl_renderer_cleanup(&G);
+	}
+	G.virgl = false;
+	G.nr_contexts = 0;
+	/* A context that stays current with a thread that ended is of no use to another */
+	if (egl_dpy != EGL_NO_DISPLAY && E.MakeCurrent) {
+		E.MakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+		if (egl_root != EGL_NO_CONTEXT)
+			E.DestroyContext(egl_dpy, egl_root);
+		egl_root = EGL_NO_CONTEXT;
+	}
+}
+
 static void *new_present_ctx(void)
 {
 	static const EGLint attr[] = {
@@ -1891,9 +1917,18 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 		}
 	}
 #ifdef SODIOID_VIRGL
-	present_stop();
+	virgl_end();
 #endif
 	logf_("served %lu frames", G.frames);
+	for (i = 0; i < GPU_MAX_RESOURCES; i++) {	/* what the guest did not give back */
+		free(G.res[i].backing);
+		free(G.res[i].pixels);
+	}
+	free(G.res);
+	G.res = NULL;
+	free(G.scan_buf);
+	G.scan_buf = NULL;
+	G.scan_buf_size = 0;
 	vu_deinit(&G.dev);
 	close(conn);
 	return 0;
