@@ -28,8 +28,10 @@ bool present_queue(unsigned int tex, uint32_t w, uint32_t h, bool bgra, bool fli
 int present_fd(void);
 /* Report to the log every second, not every 300 frames */
 void present_often(bool on);
-/* The guest's OpenGL has kept its thread for so long, for the report */
-void present_worked(int64_t us);
+/* Around everything the guest's OpenGL keeps its thread with */
+void present_work(bool on);
+/* What the screen can show in a second */
+void present_hz(unsigned int hz);
 void present_ack(void);
 
 #endif

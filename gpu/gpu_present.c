@@ -13,6 +13,7 @@
 #include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
+#include "gpu_hint.h"
 #include "gpu_present.h"
 #ifdef SODIOID_SHARE
 #include "gpu_share.h"
@@ -62,6 +63,7 @@ struct slot {
 	uint32_t w, h, fmt;
 	bool flip;
 	uint64_t seq;		/* 0: free */
+	int64_t begin, queued, cpu;
 #ifdef SODIOID_SHARE
 	struct share_buf shared;	/* the pbo's memory, if ptr is set */
 #endif
@@ -84,6 +86,9 @@ static struct {
 	int64_t since, waited, copied, worst;
 	volatile int64_t gl;	/* spent running the guest's OpenGL, by another thread */
 	volatile bool often;
+	volatile unsigned int hz;
+	int64_t begin, cpu;	/* the next frame: its first command, the work it was */
+	int64_t work, last;	/* since when the thread works, and what is counted */
 	/* frames stay on the GPU; cleared for good by whichever thread finds that it does not work */
 	volatile bool share;
 	bool share_up, tried;
@@ -99,7 +104,27 @@ static int64_t now_us(void)
 }
 
 void present_often(bool on) { P.often = on; }
-void present_worked(int64_t us) { P.gl += us; }
+void present_hz(unsigned int hz) { P.hz = hz; }
+
+void present_work(bool on)
+{
+	int64_t now = now_us();
+
+	if (on) {
+		/* After a pause: what came before had nothing to do with the next frame */
+		if (!P.begin || now - P.last > 5000) {
+			P.begin = now;
+			P.cpu = 0;
+		}
+	} else {
+		P.gl += now - P.work;
+		if (!P.begin && now - P.last > 500)	/* more than the end of the last frame */
+			P.begin = P.last;
+		P.cpu += now - P.last;
+	}
+	P.work = on ? now : P.work;
+	P.last = now;
+}
 
 static struct slot *oldest(uint64_t after)
 {
@@ -246,6 +271,7 @@ static void *present_thread(void *unused)
 {
 	(void)unused;
 	pthread_setname_np(pthread_self(), "sodioid-screen");
+	hint_thread();
 	if (!P.ops.make_current(P.thread_ctx))
 		P.ops.log("screen: the second GL context does not work");
 	P.since = now_us();
@@ -277,6 +303,7 @@ static void *present_thread(void *unused)
 		P.waited += t1 - t0;
 		if (t1 - t0 > P.worst)
 			P.worst = t1 - t0;
+		hint_frame(s->begin, now_us() - s->begin, s->cpu, t1 - s->queued, P.hz);
 		release(s);
 		P.shown++;
 		report();
@@ -335,6 +362,7 @@ void present_stop(void)
 	pthread_cond_signal(&P.cond);
 	pthread_mutex_unlock(&P.lock);
 	pthread_join(P.thread, NULL);
+	hint_stop();
 	P.on = false;
 	if (P.ops.make_current(P.ctx))
 		for (int i = 0; i < SLOTS; i++) {
@@ -429,6 +457,13 @@ bool present_queue(unsigned int tex, uint32_t w, uint32_t h, bool bgra, bool fli
 	s->h = h;
 	s->fmt = virtio_fmt;
 	s->flip = flip;
+	s->queued = now_us();
+	s->begin = P.begin ? P.begin : s->queued;
+	s->cpu = P.cpu + s->queued - P.last;
+	/* The next frame's commands may be in the same batch */
+	P.begin = 0;
+	P.last = s->queued;
+	P.cpu = 0;
 	pthread_mutex_lock(&P.lock);
 	s->seq = ++P.seq;
 	pthread_cond_signal(&P.cond);

@@ -28,6 +28,7 @@
 #include "libvhost-user.h"
 #include "standard-headers/linux/virtio_gpu.h"
 #include "gpu_core.h"
+#include "gpu_hint.h"
 #include "gpu_present.h"
 
 #ifdef SODIOID_VIRGL
@@ -97,6 +98,8 @@ static struct gpu_state {
 	struct pending pending[GPU_MAX_PENDING];
 	int nr_pending;
 	uint32_t contexts[GPU_MAX_CTX];
+	int ctx_fd[GPU_MAX_CTX];	/* readable once its GPU work is done; -1: as the renderer's own, -2: it has to be asked */
+	int fence_fd;			/* the renderer's own, -1: it has to be asked */
 	int nr_contexts;
 	bool virgl;
 	bool quit;
@@ -982,6 +985,8 @@ static bool virgl_start(void)
 	}
 	if (!egl_desktop)
 		flags |= VIRGL_RENDERER_USE_GLES;
+	else if (!getenv("SODIOID_POLL_FENCES"))
+		flags |= VIRGL_RENDERER_THREAD_SYNC;	/* says when the GPU is done: no asking every ms */
 	{
 		extern bool epoxy_is_desktop_gl(void);
 		extern int epoxy_gl_version(void);
@@ -999,10 +1004,11 @@ static bool virgl_start(void)
 		logf_("virglrenderer init failed (%d): 3D disabled", r);
 		return false;
 	}
-	logf_("3D: virglrenderer up (%s, EGL %s, Venus %s)",
+	G.fence_fd = flags & VIRGL_RENDERER_THREAD_SYNC ? virgl_renderer_get_poll_fd() : -1;
+	logf_("3D: virglrenderer up (%s, EGL %s, Venus %s, fences %s)",
 	      egl_desktop ? "desktop GL via Mesa Zink" : "Android GLES",
 	      E.QueryString(egl_dpy, EGL_VERSION),
-	      flags & VIRGL_RENDERER_VENUS ? "on" : "off");
+	      flags & VIRGL_RENDERER_VENUS ? "on" : "off", G.fence_fd >= 0 ? "signalled" : "polled");
 	if (egl_desktop && !getenv("SODIOID_SLOW_PRESENT")) {
 		void *h = dlopen(mesa_egl_lib(), RTLD_NOW | RTLD_LOCAL);
 		static char share_guard[320];
@@ -1047,19 +1053,23 @@ static const uint32_t capset_ids[] = {
 };
 #define NR_CAPSETS (sizeof(capset_ids) / sizeof(capset_ids[0]))
 
-static void ctx_track(uint32_t id, bool add)
+static void ctx_track(uint32_t id, bool add, bool venus)
 {
 	int i;
 
 	for (i = 0; i < G.nr_contexts; i++) {
 		if (G.contexts[i] == id) {
 			if (!add)
-				G.contexts[i] = G.contexts[--G.nr_contexts];
+				G.contexts[i] = G.contexts[--G.nr_contexts], G.ctx_fd[i] = G.ctx_fd[G.nr_contexts];
 			return;
 		}
 	}
-	if (add && G.nr_contexts < GPU_MAX_CTX)
+	if (add && G.nr_contexts < GPU_MAX_CTX) {
+		int fd = venus && G.fence_fd >= 0 ? virgl_renderer_context_get_poll_fd(id) : -1;
+
+		G.ctx_fd[G.nr_contexts] = !venus ? -1 : fd >= 0 ? fd : -2;
 		G.contexts[G.nr_contexts++] = id;
+	}
 }
 
 static void virgl_poll(void)
@@ -1069,6 +1079,25 @@ static void virgl_poll(void)
 	virgl_renderer_poll();
 	for (i = 0; i < G.nr_contexts; i++)
 		virgl_renderer_context_poll(G.contexts[i]);
+}
+
+/* What to wait on until GPU work is done; *ms: how long at most, as some of it only shows when asked. */
+static int fence_fds(struct pollfd *p, int *ms)
+{
+	int i, n = 0;
+
+	if (!G.nr_pending)
+		return 0;
+	*ms = G.fence_fd < 0 ? 1 : 20;
+	if (G.fence_fd >= 0)
+		p[n++] = (struct pollfd){ G.fence_fd, POLLIN, 0 };
+	for (i = 0; i < G.nr_contexts; i++) {
+		if (G.ctx_fd[i] >= 0)
+			p[n++] = (struct pollfd){ G.ctx_fd[i], POLLIN, 0 };
+		else if (G.ctx_fd[i] == -2)
+			*ms = 1;
+	}
+	return n;
 }
 
 /* Handles 3D commands; returns false if the command is not a 3D one. */
@@ -1126,7 +1155,7 @@ static bool virgl_cmd(struct virtio_gpu_ctrl_hdr *hdr, size_t len, void *resp,
 			virgl_renderer_context_create(hdr->ctx_id, nlen, c->debug_name);
 
 		if (!r) {
-			ctx_track(hdr->ctx_id, true);
+			ctx_track(hdr->ctx_id, true, (c->context_init & 0xff) == VIRTIO_GPU_CAPSET_VENUS);
 			logf_("context %u created (%.*s, capset %u)", hdr->ctx_id, (int)nlen,
 			      c->debug_name, c->context_init & 0xff);
 		}
@@ -1135,7 +1164,7 @@ static bool virgl_cmd(struct virtio_gpu_ctrl_hdr *hdr, size_t len, void *resp,
 	}
 	case VIRTIO_GPU_CMD_CTX_DESTROY:
 		virgl_renderer_context_destroy(hdr->ctx_id);
-		ctx_track(hdr->ctx_id, false);
+		ctx_track(hdr->ctx_id, false, false);
 		*type = VIRTIO_GPU_RESP_OK_NODATA;
 		return true;
 	case VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE:
@@ -1493,12 +1522,9 @@ static void cursor_image(struct virtio_gpu_update_cursor *c)
 static void handle_ctrl(VuDev *dev, int qidx)
 {
 #ifdef SODIOID_VIRGL
-	struct timespec a, b;
-
-	clock_gettime(CLOCK_MONOTONIC, &a);
+	present_work(true);
 	run_ctrl(dev, qidx);
-	clock_gettime(CLOCK_MONOTONIC, &b);
-	present_worked((b.tv_sec - a.tv_sec) * 1000000LL + (b.tv_nsec - a.tv_nsec) / 1000);
+	present_work(false);
 #else
 	run_ctrl(dev, qidx);
 #endif
@@ -1731,6 +1757,9 @@ static void take_size(bool tell)
 		G.size_gen++;
 		G.tell_again = true;
 		logf_("display is now at %u Hz", G.hz);
+#ifdef SODIOID_VIRGL
+		present_hz(G.hz);
+#endif
 	}
 	if (resize.set && (G.width != resize.w || G.height != resize.h ||
 			   G.mm_w != resize.mm_w || G.mm_h != resize.mm_h)) {
@@ -1765,6 +1794,8 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 	if (resize.wake[0] < 0 && pipe2(resize.wake, O_NONBLOCK | O_CLOEXEC))
 		resize.wake[0] = resize.wake[1] = -1;
 	pthread_mutex_unlock(&resize.lock);
+	G.fence_fd = -1;
+	hint_thread();
 	G.res = calloc(GPU_MAX_RESOURCES, sizeof(*G.res));
 	if (!G.res)
 		return -ENOMEM;
@@ -1790,8 +1821,8 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 	}
 
 	while (!G.quit) {
-		struct pollfd pfd[GPU_MAX_WATCHES + 3];
-		int n = 0, shown = -1, sized;
+		struct pollfd pfd[GPU_MAX_WATCHES + GPU_MAX_CTX + 4];
+		int n = 0, shown = -1, sized, ms = -1;
 
 		pfd[n++] = (struct pollfd){ conn, POLLIN, 0 };
 		for (i = 0; i < G.nr_watches; i++)
@@ -1804,8 +1835,11 @@ int gpu_serve(int listen_fd, uint32_t width, uint32_t height,
 #endif
 		sized = n;
 		pfd[n++] = (struct pollfd){ resize.wake[0], POLLIN, 0 };
-		/* While fences are outstanding, poll the renderer every ms. */
-		if (poll(pfd, n, G.nr_pending ? 1 : -1) < 0) {
+		i = n;
+#ifdef SODIOID_VIRGL
+		i += fence_fds(pfd + n, &ms);
+#endif
+		if (poll(pfd, i, ms) < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
