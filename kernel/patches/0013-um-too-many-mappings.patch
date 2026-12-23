@@ -1,0 +1,169 @@
+um: a program with too many mappings goes on instead of dying
+
+The host lets a process have some 65000 mappings (vm.max_map_count), and a
+page that has no neighbour in memory needs one of its own. A big program came
+to that and was killed with SIGSEGV. Now its stub drops them all when the host
+refuses another, and what the program still uses is mapped again as it faults:
+the page tables know all of it.
+
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -32,6 +32,7 @@
+ 
+ extern int um_tlb_sync(struct mm_struct *mm);	/* init_mm only */
+ struct mm_id;
++bool maps_dropped(struct mm_struct *mm);
+ int um_tlb_sync_lane(struct mm_struct *mm, struct mm_id *lane);
+ 
+ #if IS_ENABLED(CONFIG_SMP)
+--- a/arch/um/include/shared/skas/stub-data.h
++++ b/arch/um/include/shared/skas/stub-data.h
+@@ -87,6 +87,8 @@
+ 	unsigned long handed;
+ 	unsigned int kern_sleeps, child_sleeps;
+ 	unsigned char kern_short, child_short;
++	unsigned char dropped;		/* set by drop_maps() */
++	unsigned long user_end;		/* of what drop_maps() may unmap */
+ 	int signal;
+ 	unsigned short si_offset;
+ 	unsigned short mctx_offset;
+--- a/arch/um/kernel/skas/mmu.c
++++ b/arch/um/kernel/skas/mmu.c
+@@ -161,6 +161,18 @@
+ 	       smp_load_acquire(&lane_data(lane)->map_done) == READ_ONCE(lane->map_req);
+ }
+ 
++/* Has a stub had to drop its mappings? Then not all that is synced is mapped */
++bool maps_dropped(struct mm_struct *mm)
++{
++	struct mm_context *ctx = &mm->context;
++	int nr = smp_load_acquire(&ctx->nr_lanes);
++
++	for (int i = 0; i < nr; i++)
++		if (READ_ONCE(lane_data(&ctx->lane[i])->dropped))
++			return true;
++	return false;
++}
++
+ /*
+  * The stub is the "hardware" that runs an address space, and the mappings in
+  * it are the TLB, which all lanes share. Entering: bring the mappings up to
+--- a/arch/um/kernel/skas/stub.c
++++ b/arch/um/kernel/skas/stub.c
+@@ -32,12 +32,27 @@
+  * kernel that the process is reporting back the SIGALRM in a timely
+  * fashion.
+  */
++/*
++ * The host lets a process have some 65000 mappings (vm.max_map_count), and in
++ * the worst case each page of the program is one. When there are too many, all
++ * of the program goes: what it still uses comes back with its next faults, see
++ * remap() in trap.c.
++ */
++static __always_inline int drop_maps(struct stub_data *d, unsigned long err)
++{
++	if (err != (unsigned long)-ENOMEM || !d->user_end ||
++	    stub_syscall2(__NR_munmap, 0, d->user_end))
++		return 0;
++	d->dropped = 1;
++	return 1;
++}
++
+ static __always_inline int syscall_handler(int fd_map[STUB_MAX_FDS])
+ {
+ 	struct stub_data *d = get_stub_data();
+ 	int i;
+ 	unsigned long res;
+-	int fd;
++	int fd, dropped = 0;
+ 
+ 	for (i = 0; i < d->syscall_data_len; i++) {
+ 		struct stub_syscall *sc = &d->syscall_data[i];
+@@ -48,7 +63,7 @@
+ 				fd = fd_map[sc->mem.fd];
+ 			else
+ 				fd = sc->mem.fd;
+-
++again:
+ 			res = stub_syscall6(STUB_MMAP_NR,
+ 					    sc->mem.addr, sc->mem.length,
+ 					    sc->mem.prot,
+@@ -57,6 +72,10 @@
+ 					    (sc->mem.prot & PROT_WRITE ? MAP_POPULATE : 0),
+ 					    fd, sc->mem.offset);
+ 			if (res != sc->mem.addr) {
++				if (!dropped && drop_maps(d, res)) {
++					dropped = 1;
++					goto again;
++				}
+ 				d->err = res;
+ 				d->syscall_data_len = i;
+ 				return -1;
+@@ -65,7 +84,7 @@
+ 		case STUB_SYSCALL_MUNMAP:
+ 			res = stub_syscall2(__NR_munmap,
+ 					    sc->mem.addr, sc->mem.length);
+-			if (res) {
++			if (res && !drop_maps(d, res)) {
+ 				d->err = res;
+ 				d->syscall_data_len = i;
+ 				return -1;
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -197,6 +197,29 @@
+ }
+ 
+ /*
++ * A fault at a page that was mapped already: the stub had too many mappings and
++ * dropped them all. So map it again, and those around it while we are here.
++ * Page table entries may change meanwhile, whoever does that marks them too.
++ */
++#define REMAP_PAGES 32
++
++static void remap(struct vm_area_struct *vma, unsigned long address, pte_t *pte)
++{
++	unsigned long start = max(ALIGN_DOWN(address, REMAP_PAGES * PAGE_SIZE), vma->vm_start);
++	unsigned long end = min(ALIGN_DOWN(address, REMAP_PAGES * PAGE_SIZE) +
++				REMAP_PAGES * PAGE_SIZE, vma->vm_end);
++
++	pte -= ((address & PAGE_MASK) - start) / PAGE_SIZE;
++	for (unsigned long a = start; a < end; a += PAGE_SIZE, pte++) {
++		pte_t cur = READ_ONCE(*pte);
++
++		if (pte_present(cur) && pte_young(cur) && !pte_needsync(cur))
++			cmpxchg((unsigned long *)pte, pte_val(cur), pte_val(cur) | _PAGE_NEEDSYNC);
++	}
++	um_tlb_mark_sync(vma->vm_mm, start, end);
++}
++
++/*
+  * Note this is constrained to return 0, -EFAULT, -EACCES, -ENOMEM by
+  * segv().
+  */
+@@ -285,6 +308,8 @@
+ 		pte = pte_offset_kernel(pmd, address);
+ 	} while (!pte_present(*pte));
+ 	err = 0;
++	if (unlikely(!pte_needsync(*pte) && maps_dropped(mm)))
++		remap(vma, address, pte);
+ 	if (is_write)
+ 		fault_ahead(vma, address);
+ 	/*
+--- a/arch/um/os-Linux/skas/process.c
++++ b/arch/um/os-Linux/skas/process.c
+@@ -192,6 +192,7 @@
+ 
+ 			data->signal = 0;
+ 			data->spin_ticks = uml_spin_ticks;
++			data->user_end = STUB_START;
+ 			data->handed = stub_ticks();
+ 			__atomic_store_n(&data->futex, FUTEX_IN_CHILD, __ATOMIC_RELEASE);
+ 			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+@@ -617,6 +618,7 @@
+ 
+ 	data->futex = FUTEX_IN_CHILD;
+ 	data->spin_ticks = uml_spin_ticks;
++	data->user_end = STUB_START;
+ 
+ 	/* Whatever waits, so that both descriptors go along with the call */
+ 	err = syscall_stub_flush(by);
