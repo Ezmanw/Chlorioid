@@ -3,6 +3,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #ifdef __ANDROID__
 #define VK_USE_PLATFORM_ANDROID_KHR
@@ -56,6 +57,7 @@ static struct {
 	struct image img[SHARE_IMAGES];
 	uint32_t w, h;
 	int next;
+	bool native;		/* sharing by file descriptor does not work here */
 } V;
 
 static bool fail(const char *f, ...)
@@ -178,10 +180,119 @@ void share_free(struct share_buf *b)
 		vkDestroyBuffer(V.dev, (VkBuffer)b->buffer, NULL);
 	if (b->memory)
 		vkFreeMemory(V.dev, (VkDeviceMemory)b->memory, NULL);
+#ifdef __ANDROID__
+	if (b->native) {
+		if (b->ptr)
+			AHardwareBuffer_unlock(b->native, NULL);
+		AHardwareBuffer_release(b->native);
+	}
+#endif
 	memset(b, 0, sizeof(*b));
 }
 
+void share_look(struct share_buf *b)
+{
+#ifdef __ANDROID__
+	if (!b->native)
+		return;
+	if (b->ptr)
+		AHardwareBuffer_unlock(b->native, NULL);
+	b->ptr = NULL;
+	if (AHardwareBuffer_lock(b->native, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &b->ptr))
+		b->ptr = NULL;
+#else
+	(void)b;
+#endif
+}
+
+#ifdef __ANDROID__
+/* Some drivers (Adreno's) export no file descriptor of memory the CPU can see,
+ * but every Android can import its own buffers. GL gets a note that says which,
+ * see mesa-ahb.patch. */
+static bool alloc_native(struct share_buf *b, size_t size, int *fd)
+{
+	const AHardwareBuffer_Desc d = { .width = (uint32_t)size, .height = 1, .layers = 1, .format = AHARDWAREBUFFER_FORMAT_BLOB,
+		.usage = AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN };
+	const VkExternalMemoryBufferCreateInfo ext = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID };
+	const VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &ext, .size = size,
+		.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
+	VkAndroidHardwareBufferPropertiesANDROID prop = { VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID };
+	VkImportAndroidHardwareBufferInfoANDROID imp = { VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID };
+	VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp };
+	struct { char magic[8]; uint64_t buffer, size; uint32_t types, pid; } note = { .magic = { 'S', 'O', 'D', 'I', 'O', 'A', 'H', 'B' } };
+	VkMemoryRequirements req;
+	AHardwareBuffer *ahb = NULL;
+	VkDeviceMemory mem;
+	VkBuffer buf;
+	VkResult r;
+	int type;
+
+	memset(b, 0, sizeof(*b));
+	if (AHardwareBuffer_allocate(&d, &ahb))
+		return fail("no Android buffer of %zu", size);
+	b->native = ahb;
+	if ((r = vkGetAndroidHardwareBufferPropertiesANDROID(V.dev, ahb, &prop)) || (r = vkCreateBuffer(V.dev, &bci, NULL, &buf))) {
+		share_free(b);
+		return fail("Android buffer refused (%d)", r);
+	}
+	b->buffer = (uint64_t)buf;
+	vkGetBufferMemoryRequirements(V.dev, buf, &req);
+	type = memory_type(req.memoryTypeBits & prop.memoryTypeBits, 0);
+	imp.buffer = ahb;
+	mai.allocationSize = prop.allocationSize;
+	mai.memoryTypeIndex = (uint32_t)type;
+	if (type < 0 || prop.allocationSize < req.size || (r = vkAllocateMemory(V.dev, &mai, NULL, &mem))) {
+		share_free(b);
+		return fail("Android buffer not usable (%d, type %d, %zu of %zu)", r, type, (size_t)prop.allocationSize, (size_t)req.size);
+	}
+	b->memory = (uint64_t)mem;
+	if ((r = vkBindBufferMemory(V.dev, buf, mem, 0))) {
+		share_free(b);
+		return fail("Android buffer not bound (%d)", r);
+	}
+	b->size = size;
+	b->alloc = prop.allocationSize;
+	note.buffer = (uint64_t)(uintptr_t)ahb;
+	note.size = prop.allocationSize;
+	note.types = prop.memoryTypeBits;
+	note.pid = (uint32_t)getpid();
+	*fd = memfd_create("ahb", MFD_CLOEXEC);
+	if (*fd < 0 || write(*fd, &note, sizeof(note)) != sizeof(note)) {
+		if (*fd >= 0)
+			close(*fd);
+		*fd = -1;
+		share_free(b);
+		return fail("no note for OpenGL");
+	}
+	share_look(b);
+	if (!b->ptr) {
+		close(*fd);
+		*fd = -1;
+		share_free(b);
+		return fail("Android buffer not readable");
+	}
+	return true;
+}
+#endif
+
+static bool alloc_fd(struct share_buf *b, size_t size, int *fd);
+
 bool share_alloc(struct share_buf *b, size_t size, int *fd)
+{
+#ifdef __ANDROID__
+	if (fd && V.native)
+		return alloc_native(b, size, fd);
+	if (alloc_fd(b, size, fd))
+		return true;
+	V.native = fd && alloc_native(b, size, fd);
+	return V.native;
+#else
+	return alloc_fd(b, size, fd);
+#endif
+}
+
+static bool alloc_fd(struct share_buf *b, size_t size, int *fd)
 {
 	const VkExternalMemoryBufferCreateInfo ext = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
 		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT };
@@ -195,6 +306,7 @@ bool share_alloc(struct share_buf *b, size_t size, int *fd)
 	VkMemoryRequirements req;
 	VkBuffer buf;
 	VkDeviceMemory mem;
+	VkResult r[3];
 	int type;
 
 	memset(b, 0, sizeof(*b));
@@ -215,10 +327,12 @@ bool share_alloc(struct share_buf *b, size_t size, int *fd)
 	b->size = size;
 	b->alloc = req.size;
 	get.memory = mem;
-	if (vkBindBufferMemory(V.dev, buf, mem, 0) || vkMapMemory(V.dev, mem, 0, VK_WHOLE_SIZE, 0, &b->ptr) ||
-	    (fd && vkGetMemoryFdKHR(V.dev, &get, fd))) {
+	r[0] = vkBindBufferMemory(V.dev, buf, mem, 0);
+	r[1] = r[0] ? 0 : vkMapMemory(V.dev, mem, 0, VK_WHOLE_SIZE, 0, &b->ptr);
+	r[2] = r[0] || r[1] || !fd ? 0 : vkGetMemoryFdKHR(V.dev, &get, fd);
+	if (r[0] || r[1] || r[2]) {
 		share_free(b);
-		return fail("memory cannot be shared");
+		return fail("memory cannot be shared (%d %d %d)", r[0], r[1], r[2]);
 	}
 	return true;
 }

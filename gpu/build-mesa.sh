@@ -43,6 +43,8 @@ for m in "$W"/mesa-*; do
   # which would also make Zink choose a CPU Vulkan device).
   sed -i 's/if (!driver_loaded \&\& disp->Options.ForceSoftware) {/if (!driver_loaded \&\& (disp->Options.ForceSoftware || disp->Options.Zink)) {/' \
     "$m/src/egl/drivers/dri2/platform_surfaceless.c"
+  # Memory in Android's own buffers, for frames that stay on the GPU
+  grep -q SODIOAHB "$m/src/gallium/drivers/zink/zink_resource.c" || patch -d "$m" -p1 < mesa-ahb.patch
   # Android's Vulkan loader is libvulkan.so (no .1)
   sed -i 's/^#elif DETECT_OS_ANDROID$/#elif DETECT_OS_ANDROID || defined(__ANDROID__)/' \
     "$m/src/gallium/drivers/zink/zink_screen.c"

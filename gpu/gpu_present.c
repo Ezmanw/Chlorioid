@@ -193,7 +193,7 @@ static void drop(struct slot *s)
 }
 
 #ifdef SODIOID_SHARE
-#define TRIES 3
+#define TRIES 2
 
 /* How often it was tried and never came to an end: a byte in the file for each */
 static int tries(void)
@@ -254,13 +254,15 @@ static bool slot_shared(struct slot *s, size_t size)
 	glFinish();
 	glBindBuffer(PIXEL_PACK, 0);
 	glDeleteMemoryObjectsEXT(1, &mem);
-	if (glGetError() || memcmp(s->shared.ptr, mark, sizeof(mark)) || memcmp((char *)s->shared.ptr + last, mark, sizeof(mark))) {
+	share_look(&s->shared);
+	if (glGetError() || !s->shared.ptr || memcmp(s->shared.ptr, mark, sizeof(mark)) || memcmp((char *)s->shared.ptr + last, mark, sizeof(mark))) {
 		say("screen: not kept on the GPU: OpenGL and Vulkan do not see the same memory");
 		drop(s);
 		return false;
 	}
 	s->ptr = s->shared.ptr;
 	s->size = size;
+	P.why[0] = 0;		/* another way may have failed before */
 	return true;
 }
 #endif
@@ -281,7 +283,11 @@ static bool show_shared(struct slot *s)
 		fine = 0;
 	}
 	img = share_copy(&s->shared, s->w, s->h, &i);
-	if (!img || !P.sink->present_gpu(P.sink->ctx, img, i, s->ptr, s->w, s->h, s->flip, s->fmt)) {
+	if (img && (!P.sink->wants_pixels || P.sink->wants_pixels(P.sink->ctx, img, i))) {
+		share_look(&s->shared);
+		s->ptr = s->shared.ptr;
+	}
+	if (!img || !s->ptr || !P.sink->present_gpu(P.sink->ctx, img, i, s->ptr, s->w, s->h, s->flip, s->fmt)) {
 		P.share = false;
 		if (!P.why[0])
 			say("screen: not kept on the GPU: the picture came out wrong");
@@ -346,9 +352,17 @@ static void *present_thread(void *unused)
 		while (glClientWaitSync(s->sync, 0, 100000000) == TIMEOUT && !P.quit)
 			;
 		t1 = now_us();
-		if (!show_shared(s))
-			P.sink->present(P.sink->ctx, (char *)s->ptr + (s->flip ? (size_t)(s->h - 1) * s->w * 4 : 0),
+		if (!show_shared(s)) {
+#ifdef SODIOID_SHARE
+			if (s->shared.ptr) {
+				share_look(&s->shared);
+				s->ptr = s->shared.ptr;
+			}
+#endif
+			if (s->ptr)
+				P.sink->present(P.sink->ctx, (char *)s->ptr + (s->flip ? (size_t)(s->h - 1) * s->w * 4 : 0),
 					s->w, s->h, s->flip ? -(int32_t)(s->w * 4) : (int32_t)(s->w * 4), s->fmt);
+		}
 		P.copied += now_us() - t1;
 		P.waited += t1 - t0;
 		if (t1 - t0 > P.worst)

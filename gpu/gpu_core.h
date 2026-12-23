@@ -18,6 +18,8 @@ struct gpu_sink {
 	 * false: could not show it, or it looks different; then it comes through present(). */
 	bool (*present_gpu)(void *ctx, void *image, int index, const void *pixels, uint32_t width,
 			    uint32_t height, bool flip, uint32_t virtio_format);
+	/* Optional. Will present_gpu() look at pixels this time? If not, they need not be right. */
+	bool (*wants_pixels)(void *ctx, void *image, int index);
 	/* Optional. A new pointer image (B,G,R,A bytes, premultiplied; NULL: hidden). */
 	void (*cursor)(void *ctx, const void *bgra, uint32_t width, uint32_t height,
 		       uint32_t hot_x, uint32_t hot_y);

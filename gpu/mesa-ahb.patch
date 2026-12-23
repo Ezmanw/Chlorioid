@@ -1,0 +1,123 @@
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -1014,6 +1014,25 @@
+ #endif
+ 
+ 
++/* Android's Vulkan drivers may not export memory as a file descriptor, but all
++ * import an AHardwareBuffer. The one who calls glImportMemoryFdEXT then gives a
++ * memfd that holds this instead of the memory. */
++#include <unistd.h>
++#define AHB_HANDLE_TYPE ((VkExternalMemoryHandleTypeFlagBits)0x00000400)
++struct ahb_note {
++   char magic[8];
++   uint64_t buffer, size;
++   uint32_t types, pid;
++};
++
++static bool
++read_ahb_note(const struct winsys_handle *whandle, struct ahb_note *n)
++{
++   return whandle && whandle->type == ZINK_EXTERNAL_MEMORY_HANDLE &&
++          pread((int)whandle->handle, n, sizeof(*n), 0) == sizeof(*n) &&
++          !memcmp(n->magic, "SODIOAHB", 8) && n->pid == (uint32_t)getpid();
++}
++
+ struct mem_alloc_info {
+    struct winsys_handle *whandle;
+    VkMemoryPropertyFlags flags;
+@@ -1038,7 +1057,14 @@
+    }
+    if (needs_export) {
+       if (alloc_info->whandle && alloc_info->whandle->type == ZINK_EXTERNAL_MEMORY_HANDLE) {
++         struct ahb_note note;
++
+          alloc_info->external = ZINK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_BIT;
++         if (read_ahb_note(alloc_info->whandle, &note)) {
++            if (templ->target != PIPE_BUFFER)
++               return false;
++            alloc_info->external = AHB_HANDLE_TYPE;
++         }
+       } else if (screen->info.have_EXT_external_memory_dma_buf) {
+          alloc_info->external = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+          alloc_info->export_types |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+@@ -1111,6 +1137,30 @@
+       NULL,
+    };
+ 
++   struct {
++      VkStructureType sType;
++      const void *pNext;
++      void *buffer;
++   } iahb = { (VkStructureType)1000129003, NULL, NULL }; /* VkImportAndroidHardwareBufferInfoANDROID */
++
++   if (alloc_info->whandle && alloc_info->external == AHB_HANDLE_TYPE) {
++      struct ahb_note note;
++
++      if (!read_ahb_note(alloc_info->whandle, &note) || reqs->size > note.size)
++         return roc_fail_and_cleanup_object;
++      iahb.pNext = mai.pNext;
++      iahb.buffer = (void *)(uintptr_t)note.buffer;
++      mai.pNext = &iahb;
++      reqs->size = note.size;
++      reqs->memoryTypeBits &= note.types;
++      for (unsigned i = 0; !obj->bo && i < screen->info.mem_props.memoryTypeCount; i++)
++         if (reqs->memoryTypeBits & BITFIELD_BIT(i))
++            obj->bo = zink_bo(zink_bo_create(screen, reqs->size, MAX2(reqs->alignment, 256), heap, ZINK_ALLOC_NO_SUBALLOC,
++                                             i, mai.pNext, NULL));
++      obj->alignment = MAX2(reqs->alignment, 256);
++      return obj->bo ? roc_success : roc_fail_and_cleanup_object;
++   }
++
+    if (alloc_info->whandle) {
+       imfi.pNext = NULL;
+       imfi.handleType = alloc_info->external;
+@@ -1321,7 +1371,7 @@
+    embci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    if (alloc_info->external) {
+       embci.pNext = bci.pNext;
+-      embci.handleTypes = alloc_info->export_types;
++      embci.handleTypes = alloc_info->external == AHB_HANDLE_TYPE ? AHB_HANDLE_TYPE : alloc_info->export_types;
+       bci.pNext = &embci;
+    }
+ 
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -2891,6 +2891,12 @@
+    }
+ 
+    VkResult result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
++   if (result != VK_SUCCESS && dci->enabledExtensionCount > screen->info.num_extensions) {
++      /* without what is only nice to have */
++      dci->ppEnabledExtensionNames = screen->info.extensions;
++      dci->enabledExtensionCount = screen->info.num_extensions;
++      result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
++   }
+    if (result != VK_SUCCESS)
+       mesa_loge("ZINK: vkCreateDevice failed (%s)", vk_Result_to_str(result));
+ 
+@@ -2940,6 +2946,24 @@
+    dci.ppEnabledExtensionNames = screen->info.extensions;
+    dci.enabledExtensionCount = screen->info.num_extensions;
+ 
++#ifdef __ANDROID__
++   /* for memory that comes in an AHardwareBuffer, see read_ahb_note() */
++   static const char ahb[] = "VK_ANDROID_external_memory_android_hardware_buffer";
++   const char *more[ARRAY_SIZE(screen->info.extensions) + 1];
++   static VkExtensionProperties have[512];
++   uint32_t n = ARRAY_SIZE(have);
++
++   screen->vk.EnumerateDeviceExtensionProperties(screen->pdev, NULL, &n, have);
++   for (uint32_t i = 0; i < n; i++) {
++      if (strcmp(have[i].extensionName, ahb))
++         continue;
++      memcpy(more, screen->info.extensions, screen->info.num_extensions * sizeof(*more));
++      more[dci.enabledExtensionCount++] = ahb;
++      dci.ppEnabledExtensionNames = more;
++      return get_device(screen, &dci);
++   }
++#endif
++
+    return get_device(screen, &dci);
+ }
+ 

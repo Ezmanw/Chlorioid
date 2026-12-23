@@ -156,13 +156,13 @@ int main(int argc, char **argv)
 	refuse_from = shown + 3;
 	ok = run("the phone refuses after 3 frames", guard, true) && strstr(said, "through the CPU") && access(guard, F_OK) && ok;
 	refuse_from = ~0u;
-	for (int i = 0; i < 4; i++) {
+	for (int i = 0; i < 3; i++) {
 		int fd = open(guard, O_CREAT | O_WRONLY | O_TRUNC, 0600);
 
 		n = (int)write(fd, "xxx", (size_t)i);
 		close(fd);
-		ok = n == i && run(i < 3 ? "the app was closed then, but not often" : "it takes the app down each time", guard, i < 3) &&
-		     !strstr(said, "each time") == (i < 3) && !access(guard, F_OK) == (i == 3) && ok;
+		ok = n == i && run(i < 2 ? "the app was closed then, but not often" : "it takes the app down each time", guard, i < 2) &&
+		     !strstr(said, "each time") == (i < 2) && !access(guard, F_OK) == (i == 2) && ok;
 	}
 	unlink(guard);
 	still = true;

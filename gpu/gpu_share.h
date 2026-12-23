@@ -15,6 +15,7 @@
 struct share_buf {
 	uint64_t buffer, memory;	/* Vulkan's */
 	void *ptr;			/* for the CPU: checks, and when showing it fails */
+	void *native;			/* the AHardwareBuffer it is in, if any */
 	size_t size, alloc;		/* asked for, and what Vulkan took: an importer must say the same */
 };
 
@@ -25,6 +26,8 @@ void share_stop(void);
 /* Any thread. fd: to be imported by GL, which then owns it */
 bool share_alloc(struct share_buf *b, size_t size, int *fd);
 void share_free(struct share_buf *b);
+/* Before the CPU reads ptr: so that it sees what the GPU wrote */
+void share_look(struct share_buf *b);
 
 /* One thread. Copies w x h tightly packed pixels into the next of the images
  * and waits for the GPU. Returns the AHardwareBuffer (in tests: the pixels),
