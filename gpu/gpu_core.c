@@ -547,8 +547,13 @@ static uint32_t make_edid(uint8_t *e)
 	for (i = 38; i < 54; i++)
 		e[i] = 1;			/* no standard timings */
 	d = e + 54;				/* detailed timing */
-	/* in 10 kHz, and 16 bits have to do: slower for a very large screen */
+	/* in 10 kHz, and 16 bits have to do: shorter pauses for a fast screen, slower for a very large one */
 	clk = (uint32_t)((uint64_t)(w + hb) * (h + vb) * (G.hz ? G.hz : 60) / 10000);
+	if (clk > 65535) {
+		hb = 80;	/* as CVT-RBv2 has it */
+		hso = 8;
+		clk = (uint32_t)((uint64_t)(w + hb) * (h + vb) * (G.hz ? G.hz : 60) / 10000);
+	}
 	if (clk > 65535)
 		clk = 65535;
 	d[0] = clk & 0xff; d[1] = clk >> 8;

@@ -91,8 +91,9 @@ static struct {
 	int64_t work, last;	/* since when the thread works, and what is counted */
 	/* frames stay on the GPU; cleared for good by whichever thread finds that it does not work */
 	volatile bool share;
-	bool share_up, tried;
-	char guard[300];
+	bool share_up, tried, begun;
+	int64_t trying;		/* since when a frame of a new size is out */
+	char guard[300], why[120];	/* why they do not stay there */
 } P = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER, .efd = -1 };
 
 static int64_t now_us(void)
@@ -126,6 +127,16 @@ void present_work(bool on)
 	P.last = now;
 }
 
+/* As ops.log, and keeps why frames do not stay on the GPU */
+static void say(const char *m)
+{
+	static const char no[] = "screen: not kept on the GPU: ";
+
+	if (!strncmp(m, no, sizeof(no) - 1))
+		snprintf(P.why, sizeof(P.why), " (%s)", m + sizeof(no) - 1);
+	P.ops.log(m);
+}
+
 static struct slot *oldest(uint64_t after)
 {
 	struct slot *r = NULL;
@@ -152,12 +163,13 @@ static void release(struct slot *s)
 static void report(void)
 {
 	int64_t now = now_us();
-	char m[300];
+	char m[420], copy[150];
 
 	if (P.often ? now - P.since < 1000000 : P.shown < 300)
 		return;
+	snprintf(copy, sizeof(copy), "copy by the CPU%s", P.why);
 	snprintf(m, sizeof(m), "screen: %u frames in %.1f s, %u skipped, %u waited for a buffer; per frame: GPU %.1f ms (most %.1f), %s %.1f ms; OpenGL took %d %% of the time",
-		 P.shown, (now - P.since) / 1e6, P.skipped, P.busy, P.waited / 1e3 / P.shown, P.worst / 1e3, P.share ? "hand over (all on the GPU)" : "copy by the CPU", P.copied / 1e3 / P.shown,
+		 P.shown, (now - P.since) / 1e6, P.skipped, P.busy, P.waited / 1e3 / P.shown, P.worst / 1e3, P.share ? "hand over (all on the GPU)" : copy, P.copied / 1e3 / P.shown,
 		 (int)(P.gl * 100 / (now - P.since + 1)));
 	P.ops.log(m);
 	P.shown = P.skipped = P.busy = 0;
@@ -181,16 +193,34 @@ static void drop(struct slot *s)
 }
 
 #ifdef SODIOID_SHARE
+#define TRIES 3
+
+/* How often it was tried and never came to an end: a byte in the file for each */
+static int tries(void)
+{
+	char b[TRIES];
+	int fd = open(P.guard, O_RDONLY | O_CLOEXEC), n;
+
+	if (fd < 0)
+		return 0;
+	n = (int)read(fd, b, sizeof(b));
+	close(fd);
+	return n < 0 ? 0 : n;
+}
+
 /* A file that exists while something new is tried: still there at the next
- * start, it took the app down. */
+ * start, it took the app down. Or someone closed or updated the app just then,
+ * so it takes a few of them to give up. */
 static void guard(bool on)
 {
 	if (!on) {
 		unlink(P.guard);
 	} else {
-		int fd = open(P.guard, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+		int fd = P.tried ? open(P.guard, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600) : -1;
 
 		if (fd >= 0) {
+			if (write(fd, "x", 1) < 0)
+				P.ops.log("screen: cannot note that something new is tried");
 			fsync(fd);
 			close(fd);
 		}
@@ -206,8 +236,9 @@ static bool slot_shared(struct slot *s, size_t size)
 	unsigned int mem = 0;
 	int fd = -1;
 
-	if (!P.tried)
+	if (!P.begun)		/* until the first frames are on the screen */
 		guard(true);
+	P.begun = true;
 	if (!share_alloc(&s->shared, room, &fd))
 		return false;
 	while (glGetError())
@@ -224,7 +255,7 @@ static bool slot_shared(struct slot *s, size_t size)
 	glBindBuffer(PIXEL_PACK, 0);
 	glDeleteMemoryObjectsEXT(1, &mem);
 	if (glGetError() || memcmp(s->shared.ptr, mark, sizeof(mark)) || memcmp((char *)s->shared.ptr + last, mark, sizeof(mark))) {
-		P.ops.log("screen: not kept on the GPU: OpenGL and Vulkan do not see the same memory");
+		say("screen: not kept on the GPU: OpenGL and Vulkan do not see the same memory");
 		drop(s);
 		return false;
 	}
@@ -252,6 +283,8 @@ static bool show_shared(struct slot *s)
 	img = share_copy(&s->shared, s->w, s->h, &i);
 	if (!img || !P.sink->present_gpu(P.sink->ctx, img, i, s->ptr, s->w, s->h, s->flip, s->fmt)) {
 		P.share = false;
+		if (!P.why[0])
+			say("screen: not kept on the GPU: the picture came out wrong");
 		P.ops.log("screen: frames go through the CPU");
 	} else if (w != s->w || h != s->h) {
 		P.ops.log("screen: frames stay on the GPU");
@@ -261,6 +294,7 @@ static bool show_shared(struct slot *s)
 	/* The first is certainly on the screen once the second was taken */
 	if (!P.tried && (!P.share || ++fine >= 2))
 		guard(false);
+	P.trying = P.tried ? 0 : now_us();
 	return P.share;
 #else
 	return false;
@@ -280,8 +314,24 @@ static void *present_thread(void *unused)
 		int64_t t0, t1;
 
 		pthread_mutex_lock(&P.lock);
-		while (!(s = oldest(0)) && !P.quit)
+		while (!(s = oldest(0)) && !P.quit) {
+#ifdef SODIOID_SHARE
+			struct timespec t;
+
+			/* Nothing moves after the first frame: it went well all the same */
+			if (P.trying && now_us() - P.trying > 2000000) {
+				guard(false);
+				P.trying = 0;
+			}
+			if (P.trying) {
+				clock_gettime(CLOCK_REALTIME, &t);
+				t.tv_sec++;
+				pthread_cond_timedwait(&P.cond, &P.lock, &t);
+				continue;
+			}
+#endif
 			pthread_cond_wait(&P.cond, &P.lock);
+		}
 		next = s ? oldest(s->seq) : NULL;
 		pthread_mutex_unlock(&P.lock);
 		if (P.quit)
@@ -329,7 +379,10 @@ bool present_start(const struct present_ops *ops, const struct gpu_sink *sink)
 	if (P.efd < 0)
 		P.efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	P.share = false;
+	P.trying = 0;
+	P.why[0] = 0;
 #ifdef SODIOID_SHARE
+	P.tried = true;
 	if (ops->share && sink->present_gpu) {
 		snprintf(P.guard, sizeof(P.guard), "%s", ops->share);
 		P.share = true;
@@ -337,14 +390,15 @@ bool present_start(const struct present_ops *ops, const struct gpu_sink *sink)
 		SHARE_FUNCS
 #undef F
 		if (!P.share) {
-			ops->log("screen: not kept on the GPU: OpenGL cannot share memory");
-		} else if (!access(P.guard, F_OK)) {
-			ops->log("screen: not kept on the GPU: the app ended while trying that last time");
+			say("screen: not kept on the GPU: OpenGL cannot share memory");
+		} else if (tries() >= TRIES) {
+			say("screen: not kept on the GPU: the app ended each time it was tried");
 			P.share = false;
 		} else {
 			guard(true);
-			P.share = P.share_up = share_start(ops->log);
+			P.share = P.share_up = share_start(say);
 			guard(false);
+			P.begun = false;
 		}
 	}
 #endif

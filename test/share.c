@@ -58,6 +58,8 @@ static bool present_gpu(void *c, void *img, int i, const void *px, uint32_t w, u
 }
 static const struct gpu_sink sink = { .present = present, .present_gpu = present_gpu };
 
+static bool still, still_tried, still_done;	/* one frame, and then nothing moves */
+
 static bool run(const char *name, const char *guard, bool expect_gpu)
 {
 	static const uint32_t sizes[][2] = { { 1224, 2992 }, { 1224, 1496 }, { 2560, 1600 }, { 1001, 777 }, { 64, 64 } };
@@ -73,7 +75,7 @@ static bool run(const char *name, const char *guard, bool expect_gpu)
 	said[0] = 0;
 	if (!present_start(&ops, &sink))
 		return false;
-	for (int s = 0; s < 5; s++) {
+	for (int s = 0; s < (still ? 1 : 5); s++) {
 		unsigned tex;
 		uint32_t start = shown;
 
@@ -84,7 +86,7 @@ static bool run(const char *name, const char *guard, bool expect_gpu)
 		BindTexture(0xDE1, tex);
 		TexStorage2D(0xDE1, 1, 0x8058, W, H);
 		want = realloc(want, (size_t)W * H * 4);
-		for (uint32_t f = 0; f < 8; f++) {
+		for (uint32_t f = 0; f < (still ? 1 : 8); f++) {
 			bool busy;
 
 			for (uint32_t y = 0; y < H; y++)
@@ -107,7 +109,12 @@ static bool run(const char *name, const char *guard, bool expect_gpu)
 		}
 		for (int i = 0; i < 3000 && shown == start; i++)
 			usleep(1000);
-		usleep(200000);
+		still_tried = still && !access(guard, F_OK);
+		usleep(getenv("SLOW") ? 3000000 : 200000);
+		if (still) {
+			usleep(3500000);
+			still_done = access(guard, F_OK);
+		}
 		printf("  %ux%u: %u frames shown\n", W, H, shown - start);
 		current(root);
 		DeleteTextures(1, &tex);
@@ -149,8 +156,18 @@ int main(int argc, char **argv)
 	refuse_from = shown + 3;
 	ok = run("the phone refuses after 3 frames", guard, true) && strstr(said, "through the CPU") && access(guard, F_OK) && ok;
 	refuse_from = ~0u;
-	close(open(guard, O_CREAT | O_WRONLY, 0600));
-	ok = run("it crashed the app last time", guard, false) && strstr(said, "last time") && ok;
+	for (int i = 0; i < 4; i++) {
+		int fd = open(guard, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+
+		n = (int)write(fd, "xxx", (size_t)i);
+		close(fd);
+		ok = n == i && run(i < 3 ? "the app was closed then, but not often" : "it takes the app down each time", guard, i < 3) &&
+		     !strstr(said, "each time") == (i < 3) && !access(guard, F_OK) == (i == 3) && ok;
+	}
+	unlink(guard);
+	still = true;
+	ok = run("one frame only", guard, true) && still_tried && still_done && ok;
+	still = false;
 	unlink(guard);
 	ok = run("turned off", NULL, false) && ok;
 	printf(ok ? "all ok\n" : "FAILED\n");
