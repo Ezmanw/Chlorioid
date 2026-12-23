@@ -1,0 +1,13 @@
+ALSA: virtio: wait for a host that is slow, instead of failing after one buffer's time
+
+--- a/sound/virtio/virtio_pcm_ops.c	2026-12-23 00:10:05.461818043 +0000
++++ b/sound/virtio/virtio_pcm_ops.c	2026-12-23 00:10:11.748667883 +0000
+@@ -111,6 +111,8 @@
+ 
+ 	substream->runtime->hw = vss->hw;
+ 	substream->private_data = vss;
++	/* The host's player may pause for a while: that is no broken card */
++	substream->wait_time = 10000;
+ 
+ 	snd_pcm_hw_constraint_integer(substream->runtime,
+ 				      SNDRV_PCM_HW_PARAM_PERIODS);
