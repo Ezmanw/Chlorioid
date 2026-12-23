@@ -1,0 +1,47 @@
+um: sound plays again after a hiccup, and the log stays quiet
+
+A stream that was written to and not started, or whose stop was cut short, had
+messages at the host that nobody took back. Each prepare after that failed, and
+PipeWire tried again a hundred times a second, each with a line in the log:
+in KDE that kept a core busy with nothing. Take them back and go on.
+
+Also no line for each program's child that ends the way they all do.
+
+test/sound.c: 19 of 20 failed, now none.
+
+--- a/sound/virtio/virtio_pcm_ops.c
++++ b/sound/virtio/virtio_pcm_ops.c
+@@ -277,8 +277,20 @@
+ 	struct virtio_snd_msg *msg;
+ 
+ 	if (!vss->suspended) {
++		/*
++		 * Written to but never started, or the last stop was cut short:
++		 * ALSA does not stop it again, and it would never play any more.
++		 */
+ 		if (virtsnd_pcm_msg_pending_num(vss)) {
+-			dev_err(&vdev->dev, "SID %u: invalid I/O queue state\n",
++			int rc;
++
++			vss->stopped = true;
++			rc = virtsnd_pcm_sync_stop(substream);
++			if (rc)
++				return rc;
++		}
++		if (virtsnd_pcm_msg_pending_num(vss)) {
++			dev_err_ratelimited(&vdev->dev, "SID %u: invalid I/O queue state\n",
+ 				vss->sid);
+ 			return -EBADFD;
+ 		}
+--- a/arch/um/os-Linux/process.c
++++ b/arch/um/os-Linux/process.c
+@@ -84,6 +84,9 @@
+ 
+ 	/* Try to reap a child */
+ 	pid = waitpid(-1, &status, WNOHANG);
++	/* SIGKILL is how each program's child ends: no news for the log */
++	if (pid > 0 && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
++		return pid;
+ 	if (pid > 0 && WIFSIGNALED(status))
+ 		printk(UM_KERN_ERR "host child %d killed by signal %d\n",
+ 		       pid, WTERMSIG(status));
