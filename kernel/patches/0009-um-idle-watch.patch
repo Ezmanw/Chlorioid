@@ -1,0 +1,109 @@
+um: watch for work before a CPU sleeps
+
+One program that waits for another's answer idles its CPU for a few
+microseconds, but waking it from a sleep on the host takes a signal and a
+trip through the host's scheduler. An idle CPU now looks for work for up to
+uml_idle_us (100; 0: off) first, says so with TIF_POLLING_NRFLAG, so that
+others only set a flag, and looks for less long each time it was in vain.
+
+--- a/arch/um/include/asm/thread_info.h
++++ b/arch/um/include/asm/thread_info.h
+@@ -44,6 +44,10 @@
+ #define TIF_SECCOMP		9	/* secure computing */
+ #define TIF_SINGLESTEP		10	/* single stepping userspace */
+ #define TIF_SYSCALL_TRACEPOINT	11	/* syscall tracepoint instrumentation */
++#ifdef CONFIG_UML_ARM64
++#define TIF_POLLING_NRFLAG	12	/* idle, and watching TIF_NEED_RESCHED */
++#define _TIF_POLLING_NRFLAG	(1 << TIF_POLLING_NRFLAG)
++#endif
+ 
+ 
+ #define _TIF_SYSCALL_TRACE	(1 << TIF_SYSCALL_TRACE)
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -282,6 +282,7 @@
+ /* time.c */
+ void os_idle_prepare(void);
+ extern void os_idle_sleep(void);
++extern int any_signal_pending(void);
+ extern int os_timer_create(void);
+ extern int os_timer_set_interval(int cpu, unsigned long long nsecs);
+ extern int os_timer_one_shot(int cpu, unsigned long long nsecs);
+--- a/arch/um/kernel/process.c
++++ b/arch/um/kernel/process.c
+@@ -11,6 +11,8 @@
+ #include <linux/hardirq.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/sched/idle.h>
+ #include <linux/personality.h>
+ #include <linux/proc_fs.h>
+ #include <linux/ptrace.h>
+@@ -213,10 +215,66 @@
+ 		os_idle_sleep();
+ }
+ 
++#ifdef CONFIG_UML_ARM64
++/*
++ * One program that waits for the answer of another idles a CPU for a few
++ * microseconds. To wake it from a sleep on the host takes far longer, and
++ * whoever wakes it has to send a signal. So watch for work for uml_idle_us
++ * first, which others see and then only set a flag, and less and less of that
++ * while it does not pay.
++ */
++static unsigned int uml_idle_us = 100;
++core_param(uml_idle_us, uml_idle_us, uint, 0644);
++static DEFINE_PER_CPU(unsigned int, idle_shorter);
++
++static unsigned long idle_ticks(void)
++{
++	unsigned long t;
++
++	asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r" (t));
++	return t;
++}
++
++/* Interrupts are off: any_signal_pending() says if there is one */
++void arch_cpu_idle(void)
++{
++	unsigned int *shorter = this_cpu_ptr(&idle_shorter);
++	unsigned long hz, start, full, window;
++	bool work = false;
++
++	asm volatile("mrs %0, cntfrq_el0" : "=r" (hz));
++	full = hz / 1000 * READ_ONCE(uml_idle_us) / 1000;
++	window = num_online_cpus() > 1 && time_travel_mode == TT_MODE_OFF ? full >> *shorter : 0;
++	start = idle_ticks();
++
++	if (window) {
++		__current_set_polling();
++		smp_mb__after_atomic();
++		do {
++			work = need_resched() || any_signal_pending();
++		} while (!work && idle_ticks() - start < window);
++		/* From here on a signal is needed again; one more look for before */
++		if (current_clr_polling_and_test())
++			work = true;
++		if (work) {
++			*shorter = 0;
++			return;
++		}
++	}
++
++	um_idle_sleep();
++
++	if (idle_ticks() - start <= full * 2)
++		*shorter = 0;
++	else if (*shorter < 6)
++		++*shorter;
++}
++#else
+ void arch_cpu_idle(void)
+ {
+ 	um_idle_sleep();
+ }
++#endif
+ 
+ void arch_cpu_idle_prepare(void)
+ {
