@@ -1,0 +1,180 @@
+um: a copy of a process starts with nothing mapped
+
+fork() left every page of the copy marked for its stub, so its first step
+mapped all of them, though most copies use little or start another program.
+Android makes every app as a copy of a big process.
+
+Now the stub of a copy counts as one that dropped its mappings: pages come
+with their faults, a few around them and what is next to them in memory too.
+Pages shared since a fork() are written ahead as new ones are.
+
+test/copies.c, 100 MB in the emulator: a copy that writes a tenth of it takes
+170 ms instead of 1460, one that reads a tenth 60 instead of 106, one that
+reads it all 206 instead of 108.
+
+--- a/arch/um/include/asm/mmu_context.h
++++ b/arch/um/include/asm/mmu_context.h
+@@ -10,7 +10,9 @@
+ #include <linux/mm_types.h>
+ #include <linux/mmap_lock.h>
+ 
++#define arch_dup_mmap um_generic_dup_mmap
+ #include <asm/mm_hooks.h>
++#undef arch_dup_mmap
+ #include <asm/mmu.h>
+ 
+ static inline void switch_mm(struct mm_struct *prev, struct mm_struct *next, 
+@@ -24,6 +26,8 @@
+ #define destroy_context destroy_context
+ extern void destroy_context(struct mm_struct *mm);
+ 
++int arch_dup_mmap(struct mm_struct *oldmm, struct mm_struct *mm);
++
+ #include <asm-generic/mmu_context.h>
+ 
+ #endif
+--- a/arch/um/kernel/skas/mmu.c
++++ b/arch/um/kernel/skas/mmu.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/mm.h>
++#include <linux/pagewalk.h>
+ #include <linux/sched/signal.h>
+ #include <linux/slab.h>
+ #include <linux/percpu.h>
+@@ -173,6 +174,49 @@
+ 	return false;
+ }
+ 
++static int synced_pmd(pmd_t *pmd, unsigned long addr, unsigned long next, struct mm_walk *walk)
++{
++	walk->action = ACTION_CONTINUE;
++	if (pmd_present(*pmd)) {
++		pte_t *pte = pte_offset_kernel(pmd, addr);
++
++		for (; addr < next; addr += PAGE_SIZE, pte++)
++			*pte = pte_mkuptodate(*pte);
++	}
++	return 0;
++}
++
++static int walk_all(unsigned long addr, unsigned long next, struct mm_walk *walk)
++{
++	return 0;
++}
++
++static const struct mm_walk_ops synced_ops = {
++	.pmd_entry = synced_pmd,
++	.test_walk = walk_all,
++	.walk_lock = PGWALK_RDLOCK,
++};
++
++/*
++ * fork(): the copy of a big process uses little of it, and often is about to
++ * become another program. So nothing is mapped into its stub yet, that is, all
++ * counts as dropped: what it uses comes with its faults, see remap() in trap.c.
++ */
++int arch_dup_mmap(struct mm_struct *oldmm, struct mm_struct *mm)
++{
++	struct mm_context *ctx = &mm->context;
++	int ret = walk_page_range(mm, 0, TASK_SIZE, &synced_ops, NULL);
++
++	if (ret)
++		return ret;
++	scoped_guard(spinlock_irqsave, &ctx->sync_tlb_lock) {
++		ctx->sync_tlb_range_from = 0;
++		ctx->sync_tlb_range_to = 0;
++	}
++	lane_data(&ctx->lane[0])->dropped = 1;
++	return 0;
++}
++
+ /*
+  * The stub is the "hardware" that runs an address space, and the mappings in
+  * it are the TLB, which all lanes share. Entering: bring the mappings up to
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -186,7 +186,9 @@
+ 	for (i = 0; i < t->fault_ahead && address < vma->vm_end; i++) {
+ 		pte_t *pte = virt_to_pte(vma->vm_mm, address);
+ 
+-		if (pte && !pte_none(ptep_get(pte)))
++		/* Not there yet, or shared since a fork() */
++		if (pte && !pte_none(ptep_get(pte)) &&
++		    (!pte_present(ptep_get(pte)) || pte_write(ptep_get(pte))))
+ 			break;
+ 		/* May not drop the lock without FAULT_FLAG_ALLOW_RETRY */
+ 		if (handle_mm_fault(vma, address, FAULT_FLAG_WRITE, NULL) & VM_FAULT_ERROR)
+@@ -197,24 +199,50 @@
+ }
+ 
+ /*
+- * A fault at a page that was mapped already: the stub had too many mappings and
+- * dropped them all. So map it again, and those around it while we are here.
++ * The stub does not have all that the page tables have: it had too many mappings
++ * and dropped them, or the process is a copy. Either the page of this fault was
++ * one of these: map it again, and those around it while we are here. Or it is
++ * new, then only what fork() has left old around it: nobody has used that yet.
+  * Page table entries may change meanwhile, whoever does that marks them too.
+  */
+ #define REMAP_PAGES 32
++#define COPY_PAGES 8
+ 
+-static void remap(struct vm_area_struct *vma, unsigned long address, pte_t *pte)
++static bool remap_one(pte_t *pte, bool again)
+ {
+-	unsigned long start = max(ALIGN_DOWN(address, REMAP_PAGES * PAGE_SIZE), vma->vm_start);
+-	unsigned long end = min(ALIGN_DOWN(address, REMAP_PAGES * PAGE_SIZE) +
+-				REMAP_PAGES * PAGE_SIZE, vma->vm_end);
+-
+-	pte -= ((address & PAGE_MASK) - start) / PAGE_SIZE;
+-	for (unsigned long a = start; a < end; a += PAGE_SIZE, pte++) {
+-		pte_t cur = READ_ONCE(*pte);
++	pte_t cur = READ_ONCE(*pte);
++
++	if (!pte_present(cur) || pte_needsync(cur) || (pte_young(cur) && !again))
++		return false;
++	cmpxchg((unsigned long *)pte, pte_val(cur),
++		pte_val(cur) | _PAGE_ACCESSED | _PAGE_NEEDSYNC);
++	return true;
++}
+ 
+-		if (pte_present(cur) && pte_young(cur) && !pte_needsync(cur))
+-			cmpxchg((unsigned long *)pte, pte_val(cur), pte_val(cur) | _PAGE_NEEDSYNC);
++static void remap(struct vm_area_struct *vma, unsigned long address, pte_t *pte)
++{
++	bool again = !pte_needsync(*pte);
++	unsigned long size = (again ? REMAP_PAGES : COPY_PAGES) * PAGE_SIZE;
++	/* All in one page table */
++	unsigned long low = max(ALIGN_DOWN(address, PMD_SIZE), vma->vm_start);
++	unsigned long high = min(ALIGN_DOWN(address, PMD_SIZE) + PMD_SIZE, vma->vm_end);
++	unsigned long start = max(ALIGN_DOWN(address, size), low);
++	unsigned long end = min(ALIGN_DOWN(address, size) + size, high);
++	pte_t *p;
++
++	address &= PAGE_MASK;
++	for (unsigned long a = start; a < end; a += PAGE_SIZE)
++		remap_one(pte + ((long)(a - address) >> PAGE_SHIFT), again);
++	/* Neighbours in memory as well come with the same mmap() */
++	p = pte + ((long)(end - address) >> PAGE_SHIFT);
++	while (end < high && pte_present(*p) && pte_pfn(*p) == pte_pfn(p[-1]) + 1 && remap_one(p, again)) {
++		end += PAGE_SIZE;
++		p++;
++	}
++	p = pte + ((long)(start - address) >> PAGE_SHIFT);
++	while (start > low && pte_present(p[-1]) && pte_pfn(p[-1]) + 1 == pte_pfn(*p) && remap_one(p - 1, again)) {
++		start -= PAGE_SIZE;
++		p--;
+ 	}
+ 	um_tlb_mark_sync(vma->vm_mm, start, end);
+ }
+@@ -308,7 +336,7 @@
+ 		pte = pte_offset_kernel(pmd, address);
+ 	} while (!pte_present(*pte));
+ 	err = 0;
+-	if (unlikely(!pte_needsync(*pte) && maps_dropped(mm)))
++	if (maps_dropped(mm))
+ 		remap(vma, address, pte);
+ 	if (is_write)
+ 		fault_ahead(vma, address);
