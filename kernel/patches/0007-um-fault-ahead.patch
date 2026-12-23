@@ -1,0 +1,220 @@
+um: more than one page per fault for memory that is filled in order
+
+A page fault is a round trip between the guest program and this kernel. A
+program that writes fresh memory page after page (a window's pixels, a large
+malloc()) now gets up to 63 more pages with a fault, twice as many each time.
+The stub populates writable mappings, as they are about to be written to.
+
+Also: a side that waited too long kept watching only briefly, even when the
+other side then always answered soon. It now learns from how long that took.
+
+--- a/arch/arm64/um/shared/sysdep/stub.h
++++ b/arch/arm64/um/shared/sysdep/stub.h
+@@ -127,11 +127,19 @@
+ 			return 1;
+ 		}
+ 	} while (stub_ticks() - start < ticks);
+-	if (*shorter < 3)
+-		++*shorter;
+ 	return 0;
+ }
+ 
++/* Slept since start, until the other side was done at handed */
++static __always_inline void stub_slept(unsigned long start, unsigned long handed,
++				       unsigned int ticks, unsigned char *shorter)
++{
++	if ((long)(handed - start) <= (long)ticks * 2)
++		*shorter = 0;
++	else if (*shorter < 3)
++		++*shorter;
++}
++
+ static __always_inline void trap_myself(void)
+ {
+ 	__asm__ volatile ("brk #0");
+--- a/arch/um/include/asm/processor-generic.h
++++ b/arch/um/include/asm/processor-generic.h
+@@ -33,6 +33,10 @@
+ 
+ 	void *segv_continue;
+ 
++	/* Where the next write fault is if memory is being filled in order */
++	unsigned long fault_next;
++	unsigned int fault_ahead;
++
+ 	/* Contains variable sized FP registers */
+ 	struct pt_regs regs;
+ };
+--- a/arch/um/include/shared/skas/stub-data.h
++++ b/arch/um/include/shared/skas/stub-data.h
+@@ -75,9 +75,11 @@
+ 	 * Waking a sleeper costs far more than most system calls take. So each
+ 	 * side watches the futex for spin_ticks before it sleeps, says so when
+ 	 * it does, and is only woken then. *_short halves the watching while it
+-	 * does not pay.
++	 * does not pay; handed is when the futex changed, which tells a side
++	 * that slept whether watching for longer would have paid.
+ 	 */
+ 	unsigned int spin_ticks;
++	unsigned long handed;
+ 	unsigned int kern_sleeps, child_sleeps;
+ 	unsigned char kern_short, child_short;
+ 	int signal;
+--- a/arch/um/kernel/skas/stub.c
++++ b/arch/um/kernel/skas/stub.c
+@@ -51,7 +51,9 @@
+ 			res = stub_syscall6(STUB_MMAP_NR,
+ 					    sc->mem.addr, sc->mem.length,
+ 					    sc->mem.prot,
+-					    MAP_SHARED | MAP_FIXED,
++					    /* writable: written to, or about to be */
++					    MAP_SHARED | MAP_FIXED |
++					    (sc->mem.prot & PROT_WRITE ? MAP_POPULATE : 0),
+ 					    fd, sc->mem.offset);
+ 			if (res != sc->mem.addr) {
+ 				d->err = res;
+@@ -113,6 +115,7 @@
+ 	struct cmsghdr *fd_msg;
+ 	int *fd_map;
+ 	int num_fds;
++	unsigned long start;
+ 	long res;
+ 
+ 	/* Save arch state that is not part of the mcontext */
+@@ -131,6 +134,8 @@
+ 	msghdr.msg_flags = 0;
+ 
+ restart_wait:
++	start = stub_ticks();
++	d->handed = start;
+ 	__atomic_store_n(&d->futex, FUTEX_IN_KERN, __ATOMIC_RELEASE);
+ 	__atomic_thread_fence(__ATOMIC_SEQ_CST); /* the other side: sleeps, then looks */
+ 	if (__atomic_load_n(&d->kern_sleeps, __ATOMIC_RELAXED)) {
+@@ -152,6 +157,7 @@
+ 			res = 0;
+ 		}
+ 		__atomic_store_n(&d->child_sleeps, 0, __ATOMIC_RELAXED);
++		stub_slept(start, d->handed, d->spin_ticks, &d->child_short);
+ 	}
+ 
+ 	if (res < 0)
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -8,6 +8,7 @@
+ #include <linux/hardirq.h>
+ #include <linux/module.h>
+ #include <linux/uaccess.h>
++#include <linux/userfaultfd_k.h>
+ #include <linux/sched/debug.h>
+ #include <asm/current.h>
+ #include <asm/tlbflush.h>
+@@ -134,6 +135,41 @@
+ }
+ 
+ /*
++ * A fault is a round trip between the guest program and this kernel, which
++ * costs far more than a page does. So a program that fills fresh memory in
++ * order (a window's pixels, a big malloc()) gets more pages with every fault.
++ */
++#define FAULT_AHEAD_MAX 63	/* what fits the stub's queue along with the rest */
++
++static void fault_ahead(struct vm_area_struct *vma, unsigned long address)
++{
++	struct thread_struct *t = &current->thread;
++	unsigned int i;
++
++	address &= PAGE_MASK;
++	if (address != t->fault_next || userfaultfd_armed(vma) ||
++	    !(vma_is_anonymous(vma) || vma_is_shmem(vma))) {
++		t->fault_ahead = 0;
++		t->fault_next = address + PAGE_SIZE;
++		return;
++	}
++	t->fault_ahead = min(t->fault_ahead * 2 + 1, FAULT_AHEAD_MAX);
++
++	address += PAGE_SIZE;
++	for (i = 0; i < t->fault_ahead && address < vma->vm_end; i++) {
++		pte_t *pte = virt_to_pte(vma->vm_mm, address);
++
++		if (pte && !pte_none(ptep_get(pte)))
++			break;
++		/* May not drop the lock without FAULT_FLAG_ALLOW_RETRY */
++		if (handle_mm_fault(vma, address, FAULT_FLAG_WRITE, NULL) & VM_FAULT_ERROR)
++			break;
++		address += PAGE_SIZE;
++	}
++	t->fault_next = address;
++}
++
++/*
+  * Note this is constrained to return 0, -EFAULT, -EACCES, -ENOMEM by
+  * segv().
+  */
+@@ -183,8 +219,23 @@
+ 			goto out_nosemaphore;
+ 
+ 		/* The fault is fully completed (including releasing mmap lock) */
+-		if (fault & VM_FAULT_COMPLETED)
++		if (fault & VM_FAULT_COMPLETED) {
++			/* As with every new page of shared memory */
++			if (!is_write)
++				return 0;
++			if ((address & PAGE_MASK) != current->thread.fault_next) {
++				current->thread.fault_ahead = 0;
++				current->thread.fault_next = (address & PAGE_MASK) + PAGE_SIZE;
++				return 0;
++			}
++			vma = um_lock_mm_and_find_vma(mm, address, is_user);
++			if (!vma)
++				return 0;
++			if (vma->vm_flags & VM_WRITE)
++				fault_ahead(vma, address);
++			mmap_read_unlock(mm);
+ 			return 0;
++		}
+ 
+ 		if (unlikely(fault & VM_FAULT_ERROR)) {
+ 			if (fault & VM_FAULT_OOM) {
+@@ -207,6 +258,8 @@
+ 		pte = pte_offset_kernel(pmd, address);
+ 	} while (!pte_present(*pte));
+ 	err = 0;
++	if (is_write)
++		fault_ahead(vma, address);
+ 	/*
+ 	 * The below warning was added in place of
+ 	 *	pte_mkyoung(); if (is_write) pte_mkdirty();
+--- a/arch/um/os-Linux/skas/process.c
++++ b/arch/um/os-Linux/skas/process.c
+@@ -153,6 +153,7 @@
+ void wait_stub_done_seccomp(struct mm_id *mm_idp, int running, int wait_sigsys)
+ {
+ 	struct stub_data *data = (void *)mm_idp->stack;
++	unsigned long start;
+ 	int ret;
+ 
+ 	do {
+@@ -191,6 +192,7 @@
+ 
+ 			data->signal = 0;
+ 			data->spin_ticks = uml_spin_ticks;
++			data->handed = stub_ticks();
+ 			__atomic_store_n(&data->futex, FUTEX_IN_CHILD, __ATOMIC_RELEASE);
+ 			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+ 			if (__atomic_load_n(&data->child_sleeps, __ATOMIC_RELAXED))
+@@ -198,6 +200,7 @@
+ 						    FUTEX_WAKE, 1, NULL, NULL, 0));
+ 		}
+ 
++		start = stub_ticks();
+ 		if (stub_spin(&data->futex, FUTEX_IN_CHILD, uml_spin_ticks,
+ 			      &data->kern_short))
+ 			goto back;
+@@ -229,6 +232,7 @@
+ 			}
+ 		} while (__atomic_load_n(&data->futex, __ATOMIC_ACQUIRE) == FUTEX_IN_CHILD);
+ 		__atomic_store_n(&data->kern_sleeps, 0, __ATOMIC_RELAXED);
++		stub_slept(start, data->handed, uml_spin_ticks, &data->kern_short);
+ back:
+ 		if (__READ_ONCE(mm_idp->pid) < 0)
+ 			goto out_kill;
