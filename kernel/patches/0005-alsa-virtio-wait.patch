@@ -1,5 +1,16 @@
 ALSA: virtio: wait for a host that is slow, instead of failing after one buffer's time
 
+--- a/sound/virtio/virtio_card.c	2026-12-23 00:23:05.935730570 +0000
++++ b/sound/virtio/virtio_card.c	2026-12-23 00:23:05.934263572 +0000
+@@ -11,7 +11,7 @@
+ 
+ #include "virtio_card.h"
+ 
+-u32 virtsnd_msg_timeout_ms = MSEC_PER_SEC;
++u32 virtsnd_msg_timeout_ms = 10 * MSEC_PER_SEC;
+ module_param_named(msg_timeout_ms, virtsnd_msg_timeout_ms, uint, 0644);
+ MODULE_PARM_DESC(msg_timeout_ms, "Message completion timeout in milliseconds");
+ 
 --- a/sound/virtio/virtio_pcm_ops.c	2026-12-23 00:10:05.461818043 +0000
 +++ b/sound/virtio/virtio_pcm_ops.c	2026-12-23 00:10:11.748667883 +0000
 @@ -111,6 +111,8 @@
