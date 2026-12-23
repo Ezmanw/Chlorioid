@@ -1,0 +1,55 @@
+um: pages that are filled in order are neighbours in memory
+
+Each run of pages takes one mmap() on the host. After some use the lists of
+single pages have no neighbours left, so that was one for each page.
+
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -4,6 +4,8 @@
+  */
+ 
+ #include <linux/mm.h>
++#include <linux/gfp.h>
++#include <linux/log2.h>
+ #include <linux/sched/signal.h>
+ #include <linux/hardirq.h>
+ #include <linux/module.h>
+@@ -141,6 +143,29 @@
+  */
+ #define FAULT_AHEAD_MAX 63	/* what fits the stub's queue along with the rest */
+ 
++/*
++ * Pages that are neighbours in a program and in memory need one mmap() on the
++ * host, all others one each. After some use hardly any free ones are neighbours
++ * in the lists of single pages, so take a block and put its pages on top of this
++ * CPU's list, the first one last: that is the order they are given out in.
++ */
++static void gather_neighbours(unsigned int nr)
++{
++	int order;
++
++	for (order = ilog2(nr); order > 1; order--) {
++		struct page *page = alloc_pages((GFP_HIGHUSER_MOVABLE & ~__GFP_DIRECT_RECLAIM) |
++						__GFP_NOWARN | __GFP_NORETRY, order);
++
++		if (!page)
++			continue;
++		split_page(page, order);
++		for (int i = (1 << order) - 1; i >= 0; i--)
++			__free_page(page + i);
++		return;
++	}
++}
++
+ static void fault_ahead(struct vm_area_struct *vma, unsigned long address)
+ {
+ 	struct thread_struct *t = &current->thread;
+@@ -154,6 +179,8 @@
+ 		return;
+ 	}
+ 	t->fault_ahead = min(t->fault_ahead * 2 + 1, FAULT_AHEAD_MAX);
++	if (t->fault_ahead > 3)
++		gather_neighbours(t->fault_ahead + 1);
+ 
+ 	address += PAGE_SIZE;
+ 	for (i = 0; i < t->fault_ahead && address < vma->vm_end; i++) {

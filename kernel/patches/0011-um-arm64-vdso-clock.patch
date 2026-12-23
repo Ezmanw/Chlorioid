@@ -1,0 +1,591 @@
+um: arm64: programs read the clock themselves
+
+The kernel's clock is now the counter of the CPU, if it runs at the speed it
+says, and every program gets a vDSO that reads it: a system call less each
+time. clocksource=timer on the command line has it as it was.
+How it is built and mapped is from Kernarium by Yi Xie (GPL-2.0),
+https://github.com/imxieyi/Kernarium, whose entries are plain system calls.
+
+--- a/arch/arm64/um/Makefile
++++ b/arch/arm64/um/Makefile
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0
+ 
+-obj-y := binfmt_a32.o bugs.o delay.o fault.o hwcap.o mem.o ptrace.o setjmp.o signal.o \
++obj-y := vdso/ binfmt_a32.o bugs.o delay.o fault.o hwcap.o mem.o ptrace.o setjmp.o signal.o \
+ 	stub_segv.o subarch.o syscall_table.o syscalls.o sysrq.o tls.o os-Linux/
+ 
+ USER_OBJS :=
+--- a/arch/arm64/um/asm/elf.h
++++ b/arch/arm64/um/asm/elf.h
+@@ -73,4 +73,12 @@
+ extern int arch_setup_additional_pages(struct linux_binprm *bprm,
+ 				       int uses_interp);
+ 
++/* Maps the vDSO, whose address programs get at their start */
++struct mm_struct;
++extern int uml_arm64_vdso_map(struct mm_struct *mm);
++#define ARCH_DLINFO do { \
++	if (current->mm->context.vdso) \
++		NEW_AUX_ENT(AT_SYSINFO_EHDR, current->mm->context.vdso); \
++} while (0)
++
+ #endif
+--- /dev/null
++++ b/arch/arm64/um/asm/vdso.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_ARM64_ASM_VDSO_H
++#define __UM_ARM64_ASM_VDSO_H
++
++#define __VDSO_PAGES 4	/* of data, in front of the code */
++
++#endif
+--- a/arch/arm64/um/asm/vdso/clocksource.h
++++ b/arch/arm64/um/asm/vdso/clocksource.h
+@@ -2,10 +2,7 @@
+ #ifndef __UM_ARM64_ASM_VDSO_CLOCKSOURCE_H
+ #define __UM_ARM64_ASM_VDSO_CLOCKSOURCE_H
+ 
+-/* UML exposes time through Linux syscalls rather than a native guest vDSO.
+- * Keep a private enum value so the generic time namespace data layout can be
+- * built while every UML clocksource continues to publish VDSO_CLOCKMODE_NONE.
+- */
+-#define VDSO_ARCH_CLOCKMODES VDSO_CLOCKMODE_UML
++/* The counter that programs may read as well (arch/um/kernel/time.c) */
++#define VDSO_ARCH_CLOCKMODES VDSO_CLOCKMODE_ARCHTIMER
+ 
+ #endif
+--- a/arch/arm64/um/asm/vdso/gettimeofday.h
++++ b/arch/arm64/um/asm/vdso/gettimeofday.h
+@@ -1,43 +1,76 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
++/* From arch/arm64/include/asm/vdso/gettimeofday.h, Copyright (C) 2018 ARM Limited */
+ #ifndef __UM_ARM64_ASM_VDSO_GETTIMEOFDAY_H
+ #define __UM_ARM64_ASM_VDSO_GETTIMEOFDAY_H
+ 
+ #include <uapi/linux/time.h>
++#include <asm/unistd.h>
+ 
+-/* arm64 UML does not install executable guest vDSO code.  These fallbacks
+- * satisfy the generic time-data contract used by time namespaces; any future
+- * guest vDSO must replace them with the normal translated syscall gateway.
+- */
+-static __always_inline u64 __arch_get_hw_counter(
+-	s32 clock_mode, const struct vdso_time_data *vd)
++#define VDSO_HAS_CLOCK_GETRES		1
++
++static __always_inline
++int gettimeofday_fallback(struct __kernel_old_timeval *_tv,
++			  struct timezone *_tz)
+ {
+-	(void)clock_mode;
+-	(void)vd;
+-	return 0;
++	register struct timezone *tz asm("x1") = _tz;
++	register struct __kernel_old_timeval *tv asm("x0") = _tv;
++	register long ret asm ("x0");
++	register long nr asm("x8") = __NR_gettimeofday;
++
++	asm volatile(
++	"       svc #0\n"
++	: "=r" (ret)
++	: "r" (tv), "r" (tz), "r" (nr)
++	: "memory");
++
++	return ret;
+ }
+ 
+-static __always_inline long clock_gettime_fallback(
+-	clockid_t clock, struct __kernel_timespec *time)
++static __always_inline
++long clock_gettime_fallback(clockid_t _clkid, struct __kernel_timespec *_ts)
+ {
+-	(void)clock;
+-	(void)time;
+-	return -38;
++	register struct __kernel_timespec *ts asm("x1") = _ts;
++	register clockid_t clkid asm("x0") = _clkid;
++	register long ret asm ("x0");
++	register long nr asm("x8") = __NR_clock_gettime;
++
++	asm volatile(
++	"       svc #0\n"
++	: "=r" (ret)
++	: "r" (clkid), "r" (ts), "r" (nr)
++	: "memory");
++
++	return ret;
+ }
+ 
+-static __always_inline long gettimeofday_fallback(
+-	struct __kernel_old_timeval *time, struct timezone *zone)
++static __always_inline
++int clock_getres_fallback(clockid_t _clkid, struct __kernel_timespec *_ts)
+ {
+-	(void)time;
+-	(void)zone;
+-	return -38;
++	register struct __kernel_timespec *ts asm("x1") = _ts;
++	register clockid_t clkid asm("x0") = _clkid;
++	register long ret asm ("x0");
++	register long nr asm("x8") = __NR_clock_getres;
++
++	asm volatile(
++	"       svc #0\n"
++	: "=r" (ret)
++	: "r" (clkid), "r" (ts), "r" (nr)
++	: "memory");
++
++	return ret;
+ }
+ 
+-static __always_inline long clock_getres_fallback(
+-	clockid_t clock, struct __kernel_timespec *resolution)
++static __always_inline u64 __arch_get_hw_counter(s32 clock_mode,
++						 const struct vdso_time_data *vd)
+ {
+-	(void)clock;
+-	(void)resolution;
+-	return -38;
++	u64 t;
++
++	/* Changed just now: the caller looks again and makes the system call */
++	if (clock_mode == VDSO_CLOCKMODE_NONE)
++		return 0;
++	/* Not before what precedes it, nor after what follows */
++	asm volatile("isb\n\tmrs %0, cntvct_el0\n\tisb" : "=r" (t) : : "memory");
++	return t;
+ }
+ 
+ #endif
+--- a/arch/arm64/um/asm/vdso/processor.h
++++ b/arch/arm64/um/asm/vdso/processor.h
+@@ -2,6 +2,11 @@
+ #ifndef __UM_ARM64_ASM_VDSO_PROCESSOR_H
+ #define __UM_ARM64_ASM_VDSO_PROCESSOR_H
+ 
+-/* cpu_relax() is already supplied by the UML processor header. */
++#ifdef BUILD_VDSO	/* the kernel has it in asm/processor.h */
++static __always_inline void cpu_relax(void)
++{
++	asm volatile("yield" : : : "memory");
++}
++#endif
+ 
+ #endif
+--- a/arch/arm64/um/signal.c
++++ b/arch/arm64/um/signal.c
+@@ -63,6 +63,7 @@
+ 	};
+ 	struct mm_struct *mm = current->mm;
+ 	struct vm_area_struct *vma;
++	int ret;
+ 
+ 	if (!uml_sigpage)
+ 		return -ENOMEM;
+@@ -71,8 +72,11 @@
+ 	vma = _install_special_mapping(mm, UML_SIGPAGE_ADDR, PAGE_SIZE,
+ 		VM_READ | VM_EXEC | VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC,
+ 		&sigpage);
++	ret = PTR_ERR_OR_ZERO(vma);
++	if (!ret)
++		ret = uml_arm64_vdso_map(mm);
+ 	mmap_write_unlock(mm);
+-	return PTR_ERR_OR_ZERO(vma);
++	return ret;
+ }
+ 
+ static int save_fpsimd_context(struct sigcontext __user *context,
+--- /dev/null
++++ b/arch/arm64/um/vdso/Makefile
+@@ -0,0 +1,35 @@
++# SPDX-License-Identifier: GPL-2.0
++# The vDSO of a guest: tells the time without asking the kernel.
++include $(srctree)/lib/vdso/Makefile.include
++
++vobjs-y := note.o vgettimeofday.o
++obj-y += vdso.o vma.o
++vobjs := $(addprefix $(obj)/, $(vobjs-y))
++targets += $(vobjs-y) vdso.lds vdso.so vdso.so.dbg
++
++$(obj)/vdso.o: $(obj)/vdso.so
++
++# Both hash tables: glibc and bionic read the GNU one, musl the SysV one
++ldflags-y := -shared -soname=linux-vdso.so.1 --hash-style=both \
++	     -Bsymbolic --build-id=sha1 --eh-frame-hdr -z noexecstack -n -T
++
++CPPFLAGS_vdso.lds += -P -C -U$(ARCH)
++
++# It runs in programs: nothing of the kernel's own instrumentation
++CFLAGS_REMOVE_vgettimeofday.o = $(CC_FLAGS_FTRACE) -Os $(RANDSTRUCT_CFLAGS) \
++	$(KSTACK_ERASE_CFLAGS) $(GCC_PLUGINS_CFLAGS) $(CC_FLAGS_LTO) \
++	$(CC_FLAGS_CFI) -pg -fprofile-arcs -ftest-coverage \
++	-Wmissing-prototypes -Wmissing-declarations
++CFLAGS_vgettimeofday.o := -O2 -mcmodel=tiny -fno-common -fno-builtin \
++	-fno-stack-protector -ffixed-x18 -fasynchronous-unwind-tables \
++	-DDISABLE_BRANCH_PROFILING -DBUILD_VDSO -include $(c-gettimeofday-y)
++
++$(obj)/vdso.so.dbg: $(obj)/vdso.lds $(vobjs) FORCE
++	$(call if_changed,vdsold_and_vdso_check)
++
++$(obj)/%.so: OBJCOPYFLAGS := -S
++$(obj)/%.so: $(obj)/%.so.dbg FORCE
++	$(call if_changed,objcopy)
++
++quiet_cmd_vdsold_and_vdso_check = LD      $@
++      cmd_vdsold_and_vdso_check = $(cmd_ld); $(cmd_vdso_check)
+--- /dev/null
++++ b/arch/arm64/um/vdso/note.S
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * The .note sections of the vDSO, in its PT_NOTE: the kernel version, as
++ * arm64 Linux's vDSO states it, which glibc reads as the kernel's ABI level.
++ */
++
++#include <linux/uts.h>
++#include <linux/version.h>
++#include <linux/elfnote.h>
++#include <linux/build-salt.h>
++
++ELFNOTE_START(Linux, 0, "a")
++	.long LINUX_VERSION_CODE
++ELFNOTE_END
++
++BUILD_SALT
+--- /dev/null
++++ b/arch/arm64/um/vdso/vdso.S
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/init.h>
++
++	__INITDATA
++
++	.globl	uml_arm64_vdso_start
++	.globl	uml_arm64_vdso_end
++	.balign	8
++uml_arm64_vdso_start:
++	.incbin "arch/arm64/um/vdso/vdso.so"
++uml_arm64_vdso_end:
++
++	__FINIT
+--- /dev/null
++++ b/arch/arm64/um/vdso/vdso.lds.S
+@@ -0,0 +1,89 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * GNU linker script for the vDSO of an arm64 UML guest: one read-only,
++ * executable segment at address 0, as arm64 Linux's vDSO has, with the
++ * unwind tables of its entries.
++ */
++
++#include <linux/const.h>
++#include <asm/page.h>
++#include <asm/vdso.h>
++#include <vdso/datapage.h>
++
++OUTPUT_FORMAT("elf64-littleaarch64", "elf64-bigaarch64", "elf64-littleaarch64")
++OUTPUT_ARCH(aarch64)
++
++SECTIONS
++{
++	VDSO_VVAR_SYMS
++
++	. = SIZEOF_HEADERS;
++
++	.hash		: { *(.hash) }			:text
++	.gnu.hash	: { *(.gnu.hash) }
++	.dynsym		: { *(.dynsym) }
++	.dynstr		: { *(.dynstr) }
++	.gnu.version	: { *(.gnu.version) }
++	.gnu.version_d	: { *(.gnu.version_d) }
++	.gnu.version_r	: { *(.gnu.version_r) }
++
++	/*
++	 * Discard .note.gnu.property sections, which are unused and have a
++	 * different alignment requirement from the vDSO's note sections.
++	 */
++	/DISCARD/	: {
++		*(.note.GNU-stack .note.gnu.property)
++		*(.ARM.attributes)
++	}
++	.note		: { *(.note.*) }		:text	:note
++
++	.eh_frame_hdr	: { *(.eh_frame_hdr) }		:text	:eh_frame_hdr
++	.eh_frame	: { KEEP (*(.eh_frame)) }	:text
++
++	. = ALIGN(16);
++
++	.text		: { *(.text*) }			:text	=0xd503201f
++	PROVIDE (__etext = .);
++	PROVIDE (_etext = .);
++	PROVIDE (etext = .);
++
++	.dynamic	: { *(.dynamic) }		:text	:dynamic
++
++	.rodata		: { *(.rodata*) }		:text
++
++	_end = .;
++	PROVIDE(end = .);
++
++	/DISCARD/	: {
++		*(.data .data.* .gnu.linkonce.d.* .sdata*)
++		*(.bss .sbss .dynbss .dynsbss)
++	}
++}
++
++/*
++ * We must supply the ELF program headers explicitly to get just one
++ * PT_LOAD segment, and set the flags explicitly to make segments read-only.
++ */
++#define PT_GNU_EH_FRAME	0x6474e550
++
++PHDRS
++{
++	text		PT_LOAD		FLAGS(5) FILEHDR PHDRS; /* PF_R|PF_X */
++	dynamic		PT_DYNAMIC	FLAGS(4);		/* PF_R */
++	note		PT_NOTE		FLAGS(4);		/* PF_R */
++	eh_frame_hdr	PT_GNU_EH_FRAME;
++}
++
++/*
++ * This controls what symbols we export from the DSO.
++ */
++VERSION
++{
++	LINUX_2.6.39 {
++	global:
++		__kernel_gettimeofday;
++		__kernel_clock_gettime;
++		__kernel_clock_getres;
++	local: *;
++	};
++}
+--- /dev/null
++++ b/arch/arm64/um/vdso/vgettimeofday.c
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ARM64 userspace implementations of gettimeofday() and similar.
++ *
++ * Copyright (C) 2018 ARM Limited
++ *
++ */
++
++int __kernel_clock_gettime(clockid_t clock, struct __kernel_timespec *ts);
++int __kernel_gettimeofday(struct __kernel_old_timeval *tv, struct timezone *tz);
++int __kernel_clock_getres(clockid_t clock_id, struct __kernel_timespec *res);
++
++int __kernel_clock_gettime(clockid_t clock,
++			   struct __kernel_timespec *ts)
++{
++	return __cvdso_clock_gettime(clock, ts);
++}
++
++int __kernel_gettimeofday(struct __kernel_old_timeval *tv,
++			  struct timezone *tz)
++{
++	return __cvdso_gettimeofday(tv, tz);
++}
++
++int __kernel_clock_getres(clockid_t clock_id,
++			  struct __kernel_timespec *res)
++{
++	return __cvdso_clock_getres(clock_id, res);
++}
+--- /dev/null
++++ b/arch/arm64/um/vdso/vma.c
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Maps the vDSO into programs. After Kernarium's, whose entries are plain system
++ * calls; this one has the kernel's time data in front of it and reads the counter.
++ */
++#include <linux/elf.h>
++#include <linux/init.h>
++#include <linux/mm.h>
++#include <linux/sched.h>
++#include <linux/slab.h>
++#include <linux/stop_machine.h>
++#include <linux/string.h>
++#include <linux/vdso_datastore.h>
++#include <vdso/datapage.h>
++#include <asm/elf.h>
++#include <asm/vdso.h>
++
++extern char uml_arm64_vdso_start[], uml_arm64_vdso_end[];
++
++static unsigned long vdso_pages __ro_after_init;
++
++static int vdso_mremap(const struct vm_special_mapping *sm,
++		       struct vm_area_struct *new_vma)
++{
++	current->mm->context.vdso = new_vma->vm_start;
++	return 0;
++}
++
++static struct vm_special_mapping vdso_mapping __ro_after_init = {
++	.name	= "[vdso]",
++	.mremap	= vdso_mremap,
++};
++
++/* Nobody is in the middle of an update of the time then */
++static int __init move_time_data(void *page)
++{
++	memcpy(page, vdso_k_time_data, PAGE_SIZE);
++	vdso_k_time_data = page;
++	return 0;
++}
++
++static int __init vdso_init(void)
++{
++	size_t size = uml_arm64_vdso_end - uml_arm64_vdso_start;
++	struct page **list, *data;
++	unsigned long i, n = DIV_ROUND_UP(size, PAGE_SIZE);
++
++	BUILD_BUG_ON(VDSO_NR_PAGES != __VDSO_PAGES);
++	if (memcmp(uml_arm64_vdso_start, ELFMAG, SELFMAG)) {
++		pr_err("vDSO is not a valid ELF object\n");
++		return -EINVAL;
++	}
++	list = kcalloc(n + 1, sizeof(*list), GFP_KERNEL);
++	/* The kernel's own variables are not in the memory that programs can map */
++	data = alloc_page(GFP_KERNEL | __GFP_ZERO);
++	if (!list || !data)
++		goto oom;
++	for (i = 0; i < n; i++) {
++		list[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
++		if (!list[i])
++			goto oom;
++		memcpy(page_address(list[i]), uml_arm64_vdso_start + i * PAGE_SIZE,
++		       min_t(size_t, size - i * PAGE_SIZE, PAGE_SIZE));
++	}
++	stop_machine(move_time_data, page_address(data), NULL);
++	vdso_mapping.pages = list;
++	vdso_pages = n;
++	return 0;
++oom:
++	pr_err("no memory for the vDSO: programs start without one\n");
++	return -ENOMEM;
++}
++subsys_initcall(vdso_init);
++
++/* With mm's mmap lock held for writing */
++int uml_arm64_vdso_map(struct mm_struct *mm)
++{
++	unsigned long data = VDSO_NR_PAGES * PAGE_SIZE, len = vdso_pages << PAGE_SHIFT;
++	struct vm_area_struct *vma;
++	unsigned long base;
++
++	if (!vdso_pages)
++		return 0;
++	base = get_unmapped_area(NULL, 0, data + len, 0, 0);
++	if (IS_ERR_VALUE(base))
++		return base;
++	vma = vdso_install_vvar_mapping(mm, base);
++	if (IS_ERR(vma))
++		return PTR_ERR(vma);
++	vma = _install_special_mapping(mm, base + data, len,
++				       VM_READ | VM_EXEC | VM_MAYREAD | VM_MAYWRITE |
++				       VM_MAYEXEC | VM_SEALED_SYSMAP, &vdso_mapping);
++	if (IS_ERR(vma))
++		return PTR_ERR(vma);
++	mm->context.vdso = base + data;
++	return 0;
++}
+--- a/arch/um/include/asm/mmu.h
++++ b/arch/um/include/asm/mmu.h
+@@ -18,6 +18,8 @@
+ 	unsigned long lane_flags;	/* LANE_* in mmu.c */
+ 	struct mm_id *mapping;		/* whose stub changes the mappings */
+ 
++	unsigned long vdso;		/* its address, or 0 */
++
+ 	struct list_head list;
+ 
+ 	/* Address range in need of a TLB sync */
+--- a/arch/um/kernel/time.c
++++ b/arch/um/kernel/time.c
+@@ -930,6 +930,73 @@
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_UML_ARM64
++static __always_inline u64 counter(void)
++{
++	u64 t;
++
++	asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r" (t));
++	return t;
++}
++
++static u64 counter_read(struct clocksource *cs)
++{
++	return counter();
++}
++
++/* Programs read it themselves (arch/arm64/um/vdso). It needs no call to the host. */
++static struct clocksource counter_clocksource = {
++	.name		= "arch_sys_counter",
++	.rating		= 400,
++	.read		= counter_read,
++	.mask		= CLOCKSOURCE_MASK(56),
++	.flags		= CLOCK_SOURCE_IS_CONTINUOUS,
++	.vdso_clock_mode = VDSO_CLOCKMODE_ARCHTIMER,
++};
++
++/* Both clocks at one moment, as nearly as it gets in some tries */
++static void __init both_clocks(u64 *ticks, u64 *ns)
++{
++	u64 best = U64_MAX;
++
++	for (int i = 0; i < 50; i++) {
++		u64 a = counter(), n = os_nsecs(), b = counter();
++
++		if (b - a < best) {
++			best = b - a;
++			*ticks = a + (b - a) / 2;
++			*ns = n;
++		}
++	}
++}
++
++/* Not if the counter runs at another speed than it says, or is not steady */
++static void __init register_counter(void)
++{
++	u64 hz, t0, t1, n0, n1, want, is;
++
++	if (time_travel_mode != TT_MODE_OFF)
++		return;
++	asm volatile("mrs %0, cntfrq_el0" : "=r" (hz));
++	if (hz < 1000000 || hz > 10000000000ULL)
++		return;
++	both_clocks(&t0, &n0);
++	do {
++		both_clocks(&t1, &n1);
++	} while (n1 - n0 < 20 * NSEC_PER_MSEC);
++	want = n1 - n0;
++	is = mul_u64_u64_div_u64(t1 - t0, NSEC_PER_SEC, hz);
++	if (abs_diff(is, want) > want / 1000) {
++		pr_warn("counter: %llu ns passed, but it says %llu: not used\n", want, is);
++		return;
++	}
++	if (clocksource_register_hz(&counter_clocksource, hz))
++		pr_warn("counter: not registered\n");
++}
++#else
++static void __init register_counter(void) { }
++#endif
++
+ static void __init um_timer_init(void)
+ {
+ 	int err;
+@@ -950,6 +1017,7 @@
+ 		printk(KERN_ERR "clocksource_register_hz returned %d\n", err);
+ 		return;
+ 	}
++	register_counter();
+ }
+ 
+ void read_persistent_clock64(struct timespec64 *ts)
