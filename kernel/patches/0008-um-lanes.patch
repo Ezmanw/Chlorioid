@@ -1,0 +1,1046 @@
+um: threads of one program run at the same time
+
+One host thread ran all guest code of an address space, so the threads of a
+program took turns however many CPUs there were. Now an address space has
+"lanes": host threads of one process that share its mappings, each with its
+own registers, signal stack and socket. A CPU holds one while it runs guest
+code. There are as many as threads that want to run at once, up to 8; they are
+made when needed.
+
+Changes to the mappings are made by the stub of one lane, and no other may
+enter guest code or change them until it is done (mm_user_enter()). Those that
+take rights away call back every lane (mm_shootdown()), and so does
+membarrier(), whose IPIs do not reach the threads that run guest code.
+
+test/threads.c checks all of that from inside.
+
+--- a/arch/arm64/um/shared/sysdep/stub.h
++++ b/arch/arm64/um/shared/sysdep/stub.h
+@@ -145,23 +145,23 @@
+ 	__asm__ volatile ("brk #0");
+ }
+ 
+-/* The stub data starts on the page after the stub code page. */
++/* All stub code runs on the signal stack at the end of its lane's data. */
+ static __always_inline void *get_stub_data(void)
+ {
+-	unsigned long ret;
++	unsigned long sp;
+ 
+-	__asm__ volatile ("adr %0, ." : "=r" (ret));
+-	ret &= ~(UM_KERN_PAGE_SIZE - 1);
+-	return (void *)(ret + UM_KERN_PAGE_SIZE);
++	__asm__ volatile ("mov %0, sp" : "=r" (sp));
++	return (void *)((sp - 1) & ~(STUB_DATA_SIZE - 1));
+ }
+ 
+ /* Move SP below the area the stub code/data will be mapped over, then go. */
+ #define stub_start(fn)							\
+ 	__asm__ volatile (						\
+-		"mov x16, %0\n"						\
++		"movz x16, %2, lsl #16\n"				\
++		"movk x16, %0\n"					\
+ 		"sub sp, sp, x16\n"					\
+ 		"bl %c1\n"						\
+-		:: "i" (STUB_SIZE), "i" (&fn))
++		:: "i" (STUB_SIZE & 0xffff), "i" (&fn), "i" (STUB_SIZE >> 16))
+ 
+ /*
+  * TPIDR_EL0 is the guest's TLS pointer.  Userspace writes it directly with
+@@ -179,6 +179,29 @@
+ 	__asm__ volatile ("msr tpidr_el0, %0" :: "r" (arch->tpidr_el0));
+ }
+ 
++/* A new thread, which starts in stub_lane_start() */
++static __always_inline long stub_clone_lane(unsigned long flags, unsigned long sp, int *tid)
++{
++	register long x8 __asm__("x8") = __NR_clone;
++	register long x0 __asm__("x0") = flags;
++	register long x1 __asm__("x1") = sp;
++	register long x2 __asm__("x2") = (long)tid;
++	register long x3 __asm__("x3") = 0;
++	register long x4 __asm__("x4") = 0;
++
++	__asm__ volatile ("svc #0\n"
++			  "cbnz x0, 1f\n"
++			  "mov x29, xzr\n"
++			  "mov x30, xzr\n"
++			  "b stub_lane_start\n"
++			  "1:"
++			  : "+r" (x0)
++			  : "r" (x8), "r" (x1), "r" (x2), "r" (x3), "r" (x4)
++			  : "memory", "cc");
++	return x0;
++}
++
++extern void stub_lane_start(void);
+ extern void stub_segv_handler(int, siginfo_t *, void *);
+ extern void stub_syscall_handler(void);
+ extern void stub_signal_interrupt(int, siginfo_t *, void *);
+--- a/arch/um/include/asm/mmu.h
++++ b/arch/um/include/asm/mmu.h
+@@ -7,15 +7,16 @@
+ #define __ARCH_UM_MMU_H
+ 
+ #include "linux/types.h"
+-#include <linux/mutex.h>
++#include <as-layout.h>
+ #include <linux/spinlock.h>
+ #include <mm_id.h>
+ 
+ typedef struct mm_context {
+-	struct mm_id id;
+-	struct mutex turnstile;
+-	struct task_struct *turnstile_owner;
+-	unsigned int user_seq;		/* odd while a CPU runs the stub */
++	struct mm_id lane[STUB_LANES];
++	int nr_lanes;			/* only grows */
++	unsigned long lanes_busy;	/* a bit for each that is held */
++	unsigned long lane_flags;	/* LANE_* in mmu.c */
++	struct mm_id *mapping;		/* whose stub changes the mappings */
+ 
+ 	struct list_head list;
+ 
+@@ -27,7 +28,6 @@
+ 
+ #define INIT_MM_CONTEXT(mm)						\
+ 	.context = {							\
+-		.turnstile = __MUTEX_INITIALIZER(mm.context.turnstile),	\
+ 		.sync_tlb_lock = __SPIN_LOCK_INITIALIZER(mm.context.sync_tlb_lock), \
+ 	}
+ 
+--- a/arch/um/include/asm/processor-generic.h
++++ b/arch/um/include/asm/processor-generic.h
+@@ -18,6 +18,7 @@
+ #include <asm/cpufeatures.h>
+ 
+ struct mm_struct;
++struct mm_id;
+ 
+ struct thread_struct {
+ 	struct pt_regs *segv_regs;
+@@ -33,6 +34,9 @@
+ 
+ 	void *segv_continue;
+ 
++	/* What runs the guest code of this task right now */
++	struct mm_id *lane;
++
+ 	/* Where the next write fault is if memory is being filled in order */
+ 	unsigned long fault_next;
+ 	unsigned int fault_ahead;
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -30,7 +30,9 @@
+  *  - flush_tlb_kernel_range(start, end) flushes a range of kernel pages
+  */
+ 
+-extern int um_tlb_sync(struct mm_struct *mm);
++extern int um_tlb_sync(struct mm_struct *mm);	/* init_mm only */
++struct mm_id;
++int um_tlb_sync_lane(struct mm_struct *mm, struct mm_id *lane);
+ 
+ #if IS_ENABLED(CONFIG_SMP)
+ void mm_shootdown(struct mm_struct *mm);
+--- a/arch/um/include/shared/as-layout.h
++++ b/arch/um/include/shared/as-layout.h
+@@ -38,10 +38,15 @@
+ #ifdef CONFIG_UML_ARM64
+ /* arm64 signal frames are ~4.6 KiB and MINSIGSTKSZ is 5 KiB. */
+ #define STUB_DATA_PAGES 4
++/* Threads of one address space that can run at once, see mm_id.h */
++#define STUB_LANES 8
+ #else
+ #define STUB_DATA_PAGES 2
++#define STUB_LANES 1
+ #endif
+-#define STUB_SIZE ((1 + STUB_DATA_PAGES) * UM_KERN_PAGE_SIZE)
++#define STUB_DATA_SIZE (STUB_DATA_PAGES * UM_KERN_PAGE_SIZE)
++/* The data of each lane is aligned to its size: the stub finds it by its stack */
++#define STUB_SIZE (UM_KERN_PAGE_SIZE + STUB_LANES * STUB_DATA_SIZE)
+ #define STUB_END (STUB_START + STUB_SIZE)
+ 
+ #ifndef __ASSEMBLER__
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -207,6 +207,7 @@
+ /* process.c */
+ pid_t os_reap_child(void);
+ extern void os_alarm_process(int pid);
++extern void os_alarm_lane(int tgid, int tid);
+ extern void os_kill_process(int pid, int reap_child);
+ extern void os_kill_ptraced_process(int pid, int reap_child);
+ 
+@@ -301,6 +302,7 @@
+ /* skas/process.c */
+ extern int is_skas_winch(int pid, int fd, void *data);
+ extern int start_userspace(struct mm_id *mm_id);
++extern int start_lane(struct mm_id *by, struct mm_id *lane, int index);
+ extern void userspace(struct uml_pt_regs *regs);
+ extern void new_thread(void *stack, jmp_buf *buf, void (*handler)(void));
+ extern void switch_threads(jmp_buf *me, jmp_buf *you);
+--- a/arch/um/include/shared/skas/mm_id.h
++++ b/arch/um/include/shared/skas/mm_id.h
+@@ -10,8 +10,21 @@
+ 
+ #define STUB_MAX_FDS 4
+ 
++/*
++ * A lane is one host thread that can run guest code of an address space. All
++ * lanes of an address space are threads of one host process, and as many
++ * threads of a guest program can run at once as there are lanes. The first
++ * comes with the address space, the others when its threads need them.
++ *
++ * A lane is held by a guest CPU from before its mappings are brought up to
++ * date until it is back from guest code; the holder never sleeps while the
++ * lane runs.
++ */
++struct task_struct;
+ struct mm_id {
+-	int pid;
++	int pid;			/* of the host thread, negative once dead */
++	unsigned int user_seq;		/* odd while the lane may run guest code */
++	unsigned int map_req;		/* see mm_user_enter() */
+ 	unsigned long stack;
+ 	int syscall_data_len;
+ 
+@@ -21,8 +34,8 @@
+ 	int syscall_fd_map[STUB_MAX_FDS];
+ };
+ 
+-void enter_turnstile(struct mm_id *mm_id) __acquires(turnstile);
+-void exit_turnstile(struct mm_id *mm_id) __releases(turnstile);
++struct mm_id *enter_lane(void);
++void exit_lane(struct mm_id *lane);
+ 
+ /* Bracket the time a CPU runs the stub: map in what changed, then own it */
+ void mm_user_enter(struct mm_id *mm_id);
+--- a/arch/um/include/shared/skas/skas.h
++++ b/arch/um/include/shared/skas/skas.h
+@@ -14,7 +14,6 @@
+ extern void handle_syscall(struct uml_pt_regs *regs);
+ extern unsigned long current_stub_stack(void);
+ extern struct mm_id *current_mm_id(void);
+-extern void current_mm_sync(void);
+ void mm_user_abort(void);
+ void initial_jmpbuf_lock(void);
+ void initial_jmpbuf_unlock(void);
+--- a/arch/um/include/shared/skas/stub-data.h
++++ b/arch/um/include/shared/skas/stub-data.h
+@@ -47,6 +47,7 @@
+ 	STUB_SYSCALL_UNSET = 0,
+ 	STUB_SYSCALL_MMAP,
+ 	STUB_SYSCALL_MUNMAP,
++	STUB_SYSCALL_LANE,	/* mem: the lane's data; prot: the index of its socket */
+ };
+ 
+ struct stub_syscall {
+@@ -70,6 +71,10 @@
+ 
+ 	/* data shared with signal handler (only used in seccomp mode) */
+ 	short restart_wait;
++	unsigned short sock;		/* where this lane receives file descriptors */
++	unsigned short close_fd;
++	int tid;
++	unsigned int map_req, map_done;	/* see mm_user_enter() */
+ 	unsigned int futex;
+ 	/*
+ 	 * Waking a sleeper costs far more than most system calls take. So each
+--- a/arch/um/kernel/reboot.c
++++ b/arch/um/kernel/reboot.c
+@@ -29,7 +29,7 @@
+ 		t = find_lock_task_mm(p);
+ 		if (!t)
+ 			continue;
+-		pid = t->mm->context.id.pid;
++		pid = t->mm->context.lane[0].pid;
+ 		task_unlock(t);
+ 		os_kill_ptraced_process(pid, 1);
+ 	}
+--- a/arch/um/kernel/skas/mmu.c
++++ b/arch/um/kernel/skas/mmu.c
+@@ -23,7 +23,7 @@
+ #include <stub-data.h>
+ 
+ /* Ensure the stub_data struct covers the allocated area */
+-static_assert(sizeof(struct stub_data) == STUB_DATA_PAGES * UM_KERN_PAGE_SIZE);
++static_assert(sizeof(struct stub_data) == STUB_DATA_SIZE);
+ 
+ /* uml_spin_us=, also /sys/module/kernel/parameters/uml_spin_us */
+ extern unsigned int uml_spin_ticks;
+@@ -59,63 +59,171 @@
+ static spinlock_t mm_list_lock;
+ static struct list_head mm_list;
+ 
+-void enter_turnstile(struct mm_id *mm_id) __acquires(turnstile)
++#define LANE_ADDING	0	/* one is being made */
++#define LANE_WANTED	1	/* a task found none free */
++#define LANE_FAILED	2	/* the host did not let us make another */
++
++static struct stub_data *lane_data(struct mm_id *lane)
++{
++	return (struct stub_data *)lane->stack;
++}
++
++static void lane_interrupt(struct mm_context *ctx, struct mm_id *lane)
++{
++	os_alarm_lane(READ_ONCE(ctx->lane[0].pid), READ_ONCE(lane->pid));
++}
++
++/* Keep one more than are in use, as long as there are threads to use it */
++static bool lane_missing(struct mm_context *ctx)
++{
++	int nr = READ_ONCE(ctx->nr_lanes);
++
++	if (nr >= STUB_LANES || nr >= uml_ncpus || !using_seccomp ||
++	    test_bit(LANE_FAILED, &ctx->lane_flags))
++		return false;
++	return test_bit(LANE_WANTED, &ctx->lane_flags) ||
++	       (get_nr_threads(current) > nr &&
++		hweight_long(READ_ONCE(ctx->lanes_busy)) >= nr);
++}
++
++static void add_lane(struct mm_context *ctx, struct mm_id *by)
++{
++	struct mm_id *lane;
++	int nr;
++
++	if (test_and_set_bit_lock(LANE_ADDING, &ctx->lane_flags))
++		return;
++	nr = ctx->nr_lanes;
++	if (nr < STUB_LANES) {
++		lane = &ctx->lane[nr];
++		memset(lane, 0, sizeof(*lane));
++		lane->stack = __get_free_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN,
++					       ilog2(STUB_DATA_PAGES));
++		if (!lane->stack || start_lane(by, lane, nr)) {
++			if (lane->stack)
++				free_pages(lane->stack, ilog2(STUB_DATA_PAGES));
++			lane->stack = 0;
++			set_bit(LANE_FAILED, &ctx->lane_flags);
++		} else {
++			smp_store_release(&ctx->nr_lanes, nr + 1);
++		}
++	}
++	clear_bit(LANE_WANTED, &ctx->lane_flags);
++	clear_bit_unlock(LANE_ADDING, &ctx->lane_flags);
++}
++
++struct mm_id *enter_lane(void)
++{
++	struct mm_context *ctx = &current->mm->context;
++	struct mm_id *lane;
++	int i, n, nr;
++
++	for (;;) {
++		nr = smp_load_acquire(&ctx->nr_lanes);
++		/* The same for the same CPU, if it can be */
++		i = raw_smp_processor_id() % nr;
++		for (n = 0; n < nr; n++, i = (i + 1) % nr)
++			if (!test_bit(i, &ctx->lanes_busy) &&
++			    !test_and_set_bit_lock(i, &ctx->lanes_busy))
++				goto found;
++		/* The next one that comes back makes another, if it may */
++		set_bit(LANE_WANTED, &ctx->lane_flags);
++		lane_interrupt(ctx, &ctx->lane[0]);
++		schedule_timeout_uninterruptible(1);
++	}
++found:
++	lane = &ctx->lane[i];
++	if (unlikely(lane_missing(ctx)))
++		add_lane(ctx, lane);
++
++	WRITE_ONCE(current->thread.lane, lane);
++	barrier();
++	/* An interrupt before that could not call us back: it is on us */
++	if (unlikely(read_thread_flags() & _TIF_WORK_MASK))
++		lane_interrupt(ctx, lane);
++	return lane;
++}
++
++void exit_lane(struct mm_id *lane)
+ {
+-	struct mm_context *ctx = container_of(mm_id, struct mm_context, id);
++	struct mm_context *ctx = &current->mm->context;
+ 
+-	mutex_lock(&ctx->turnstile);
+-	WRITE_ONCE(ctx->turnstile_owner, current);
++	WRITE_ONCE(current->thread.lane, NULL);
++	clear_bit_unlock(lane - ctx->lane, &ctx->lanes_busy);
+ }
+ 
+-void exit_turnstile(struct mm_id *mm_id) __releases(turnstile)
++/* Has the last lane that took changes to the mappings also made them? */
++static bool maps_done(struct mm_context *ctx)
+ {
+-	struct mm_context *ctx = container_of(mm_id, struct mm_context, id);
++	struct mm_id *lane = READ_ONCE(ctx->mapping);
+ 
+-	WRITE_ONCE(ctx->turnstile_owner, NULL);
+-	mutex_unlock(&ctx->turnstile);
++	return !lane || READ_ONCE(lane->pid) < 0 ||
++	       smp_load_acquire(&lane_data(lane)->map_done) == READ_ONCE(lane->map_req);
+ }
+ 
+ /*
+  * The stub is the "hardware" that runs an address space, and the mappings in
+- * it are the TLB. Entering: bring the mappings up to date, then announce that
+- * they are in use. A change that lands in between is either seen here or its
+- * flush sees user_seq odd and interrupts us (mm_shootdown()).
++ * it are the TLB, which all lanes share. Entering: bring the mappings up to
++ * date, then announce that they are in use. A change that lands in between is
++ * either seen here or its flush sees user_seq odd and interrupts us
++ * (mm_shootdown()).
++ *
++ * What changed is only queued here: the stub of the lane does it on its way to
++ * the guest code. No other lane may run guest code or change mappings before
++ * that is done, or it would use what is no longer there, or undo what is newer.
++ * So the lane is named in ctx->mapping before the changes are taken, and
++ * is done with them when its stub has set map_done to map_req.
+  */
+-void mm_user_enter(struct mm_id *mm_id)
++void mm_user_enter(struct mm_id *lane)
+ {
+-	struct mm_context *ctx = container_of(mm_id, struct mm_context, id);
+-	struct mm_struct *mm = container_of(ctx, struct mm_struct, context);
+-
+-	for (;;) {
+-		um_tlb_sync(mm);
+-		WRITE_ONCE(ctx->user_seq, ctx->user_seq + 1);
+-		smp_mb();	/* pairs with mm_shootdown() */
+-		if (likely(!READ_ONCE(ctx->sync_tlb_range_to)))
++	struct mm_context *ctx = &current->mm->context;
++	struct stub_data *data = lane_data(lane);
++	unsigned long flags;
++	unsigned int spins = 0;
++
++	WRITE_ONCE(lane->user_seq, lane->user_seq + 1);
++	smp_mb();	/* pairs with mm_shootdown() */
++	if (likely(!READ_ONCE(ctx->sync_tlb_range_to))) {
++		smp_rmb();	/* pairs with um_tlb_sync_lane() */
++		if (likely(!lane->syscall_data_len && maps_done(ctx)))
+ 			return;
+-		smp_store_release(&ctx->user_seq, ctx->user_seq + 1);
+ 	}
++	smp_store_release(&lane->user_seq, lane->user_seq + 1);
++
++	spin_lock_irqsave(&ctx->sync_tlb_lock, flags);
++	while (!maps_done(ctx)) {
++		cpu_relax();
++		/* The host may need this CPU to run the other one */
++		if (!(++spins % 1024))
++			os_sched_yield();
++	}
++	WRITE_ONCE(lane->map_req, lane->map_req + 1);
++	WRITE_ONCE(ctx->mapping, lane);
++	smp_wmb();	/* pairs with the above, see also um_tlb_sync_lane() */
++	um_tlb_sync_lane(current->mm, lane);
++	WRITE_ONCE(data->map_req, lane->map_req);
++	if (!lane->syscall_data_len)
++		WRITE_ONCE(data->map_done, lane->map_req);
++	WRITE_ONCE(lane->user_seq, lane->user_seq + 1);
++	smp_mb();	/* pairs with mm_shootdown() */
++	spin_unlock_irqrestore(&ctx->sync_tlb_lock, flags);
+ }
+ 
+-void mm_user_exit(struct mm_id *mm_id)
++void mm_user_exit(struct mm_id *lane)
+ {
+-	struct mm_context *ctx = container_of(mm_id, struct mm_context, id);
+-
+-	smp_store_release(&ctx->user_seq, ctx->user_seq + 1);
++	smp_store_release(&lane->user_seq, lane->user_seq + 1);
+ }
+ 
+-/* The current task dies between enter_turnstile() and exit_turnstile() */
++/* The current task dies between enter_lane() and exit_lane() */
+ void mm_user_abort(void)
+ {
+-	struct mm_context *ctx;
++	struct mm_id *lane = current->thread.lane;
+ 
+-	if (!current->mm)
++	if (!lane)
+ 		return;
+-	ctx = &current->mm->context;
+-	if (READ_ONCE(ctx->turnstile_owner) != current)
+-		return;
+-	if (ctx->user_seq & 1)
+-		mm_user_exit(&ctx->id);
+-	exit_turnstile(&ctx->id);
++	if (lane->user_seq & 1)
++		mm_user_exit(lane);
++	exit_lane(lane);
+ }
+ 
+ #if IS_ENABLED(CONFIG_SMP)
+@@ -162,18 +270,22 @@
+ void mm_shootdown(struct mm_struct *mm)
+ {
+ 	struct mm_context *ctx = &mm->context;
+-	unsigned int seq, spins = 0;
+-	int cpu;
++	unsigned int seq[STUB_LANES], spins = 0;
++	int cpu, i, nr;
+ 
+ 	if (uml_ncpus == 1)
+ 		return;
+ 
+ 	smp_mb();	/* pairs with mm_user_enter() and um_uaccess_begin() */
+ 
+-	seq = READ_ONCE(ctx->user_seq);
+-	if (seq & 1) {
+-		os_alarm_process(ctx->id.pid);
+-		while (READ_ONCE(ctx->user_seq) == seq) {
++	nr = smp_load_acquire(&ctx->nr_lanes);
++	for (i = 0; i < nr; i++) {
++		seq[i] = READ_ONCE(ctx->lane[i].user_seq);
++		if (seq[i] & 1)
++			lane_interrupt(ctx, &ctx->lane[i]);
++	}
++	for (i = 0; i < nr; i++) {
++		while ((seq[i] & 1) && READ_ONCE(ctx->lane[i].user_seq) == seq[i]) {
+ 			cpu_relax();
+ 			/* The host may need this CPU to run the other one */
+ 			if (!(++spins % 1024))
+@@ -196,13 +308,16 @@
+ 
+ int init_new_context(struct task_struct *task, struct mm_struct *mm)
+ {
+-	struct mm_id *new_id = &mm->context.id;
++	struct mm_id *new_id = &mm->context.lane[0];
+ 	unsigned long stack = 0;
+ 	int ret = -ENOMEM;
+ 
+-	mutex_init(&mm->context.turnstile);
+-	mm->context.turnstile_owner = NULL;
+-	mm->context.user_seq = 0;
++	/* This may be a copy of the parent's */
++	memset(mm->context.lane, 0, sizeof(mm->context.lane));
++	mm->context.nr_lanes = 1;
++	mm->context.lanes_busy = 0;
++	mm->context.lane_flags = 0;
++	mm->context.mapping = NULL;
+ 	spin_lock_init(&mm->context.sync_tlb_lock);
+ 
+ 	stack = __get_free_pages(GFP_KERNEL | __GFP_ZERO, ilog2(STUB_DATA_PAGES));
+@@ -236,6 +351,7 @@
+ void destroy_context(struct mm_struct *mm)
+ {
+ 	struct mm_context *mmu = &mm->context;
++	int i;
+ 
+ 	/*
+ 	 * If init_new_context wasn't called, this will be
+@@ -245,24 +361,25 @@
+ 	 *
+ 	 * Negative cases happen if the child died unexpectedly.
+ 	 */
+-	if (mmu->id.pid >= 0 && mmu->id.pid < 2) {
++	if (mmu->lane[0].pid >= 0 && mmu->lane[0].pid < 2) {
+ 		printk(KERN_ERR "corrupt mm_context - pid = %d\n",
+-		       mmu->id.pid);
++		       mmu->lane[0].pid);
+ 		return;
+ 	}
+ 
+ 	scoped_guard(spinlock_irqsave, &mm_list_lock)
+ 		list_del(&mm->context.list);
+ 
+-	if (mmu->id.pid > 0) {
+-		os_kill_ptraced_process(mmu->id.pid, 1);
+-		mmu->id.pid = -1;
++	if (mmu->lane[0].pid > 0) {
++		os_kill_ptraced_process(mmu->lane[0].pid, 1);
++		mmu->lane[0].pid = -1;
+ 	}
+ 
+-	if (using_seccomp && mmu->id.sock)
+-		os_close_file(mmu->id.sock);
+-
+-	free_pages(mmu->id.stack, ilog2(STUB_DATA_PAGES));
++	for (i = 0; i < mmu->nr_lanes; i++) {
++		if (using_seccomp && mmu->lane[i].sock)
++			os_close_file(mmu->lane[i].sock);
++		free_pages(mmu->lane[i].stack, ilog2(STUB_DATA_PAGES));
++	}
+ }
+ 
+ static irqreturn_t mm_sigchld_irq(int irq, void* dev)
+@@ -280,18 +397,23 @@
+ 		* See wait_stub_done_seccomp for more details.
+ 		*/
+ 		list_for_each_entry(mm_context, &mm_list, list) {
+-			if (mm_context->id.pid == pid) {
+-				struct stub_data *stub_data;
+-				printk("Unexpectedly lost MM child! Affected tasks will segfault.");
++			if (mm_context->lane[0].pid == pid) {
++				int i;
+ 
+-				/* Marks the MM as dead */
+-				mm_context->id.pid = -1;
++				printk("Unexpectedly lost MM child! Affected tasks will segfault.");
+ 
+-				stub_data = (void *)mm_context->id.stack;
+-				stub_data->futex = FUTEX_IN_KERN;
++				/* All lanes died with it. Marks the MM as dead */
++				for (i = 0; i < STUB_LANES; i++) {
++					struct stub_data *stub_data = lane_data(&mm_context->lane[i]);
++
++					mm_context->lane[i].pid = -1;
++					if (!stub_data)
++						continue;
++					stub_data->futex = FUTEX_IN_KERN;
+ #if IS_ENABLED(CONFIG_SMP)
+-				os_futex_wake(&stub_data->futex);
++					os_futex_wake(&stub_data->futex);
+ #endif
++				}
+ 
+ 				/*
+ 				 * NOTE: Currently executing syscalls by
+--- a/arch/um/kernel/skas/process.c
++++ b/arch/um/kernel/skas/process.c
+@@ -47,23 +47,12 @@
+ 	if (current->mm == NULL)
+ 		return 0;
+ 
+-	return current->mm->context.id.stack;
++	return current->mm->context.lane[0].stack;
+ }
+ 
+ struct mm_id *current_mm_id(void)
+ {
+-	if (current->mm == NULL)
+-		return NULL;
+-
+-	return &current->mm->context.id;
+-}
+-
+-void current_mm_sync(void)
+-{
+-	if (current->mm == NULL)
+-		return;
+-
+-	um_tlb_sync(current->mm);
++	return current->thread.lane;
+ }
+ 
+ static DEFINE_SPINLOCK(initial_jmpbuf_spinlock);
+--- a/arch/um/kernel/skas/stub.c
++++ b/arch/um/kernel/skas/stub.c
+@@ -8,6 +8,7 @@
+ #include <linux/futex.h>
+ #include <sys/socket.h>
+ #include <errno.h>
++#include <linux/sched.h>
+ 
+ /*
+  * Known security issues
+@@ -70,6 +71,32 @@
+ 				return -1;
+ 			}
+ 			break;
++#ifdef CONFIG_UML_ARM64
++		case STUB_SYSCALL_LANE: {
++			struct stub_data *n = (void *)sc->mem.addr;
++
++			res = stub_syscall6(STUB_MMAP_NR,
++					    sc->mem.addr, sc->mem.length,
++					    PROT_READ | PROT_WRITE,
++					    MAP_SHARED | MAP_FIXED,
++					    fd_map[sc->mem.fd], sc->mem.offset);
++			if (res == sc->mem.addr) {
++				/* It gets a copy of our file descriptors, not the table */
++				n->sock = fd_map[sc->mem.prot];
++				n->close_fd = fd_map[sc->mem.fd];
++				res = stub_clone_lane(CLONE_VM | CLONE_FS | CLONE_SIGHAND |
++						      CLONE_THREAD | CLONE_SYSVSEM |
++						      CLONE_PARENT_SETTID,
++						      sc->mem.addr + sc->mem.length, &n->tid);
++				if ((long)res > 0)
++					break;
++				stub_syscall2(__NR_munmap, sc->mem.addr, sc->mem.length);
++			}
++			d->err = res;
++			d->syscall_data_len = i;
++			return -1;
++		}
++#endif
+ 		default:
+ 			d->err = -95; /* EOPNOTSUPP */
+ 			d->syscall_data_len = i;
+@@ -166,7 +193,7 @@
+ 	if (d->syscall_data_len) {
+ 		/* Read passed FDs (if any) */
+ 		do {
+-			res = stub_syscall3(__NR_recvmsg, 0, (unsigned long)&msghdr, 0);
++			res = stub_syscall3(__NR_recvmsg, d->sock, (unsigned long)&msghdr, 0);
+ 		} while (res == -EINTR);
+ 
+ 		/* We should never have a receive error (other than -EAGAIN) */
+@@ -182,6 +209,7 @@
+ 
+ 		/* Try running queued syscalls. */
+ 		res = syscall_handler(fd_map);
++		__atomic_store_n(&d->map_done, d->map_req, __ATOMIC_RELEASE);
+ 
+ 		while (num_fds)
+ 			stub_syscall2(__NR_close, fd_map[--num_fds], 0);
+@@ -209,3 +237,31 @@
+ 	/* We must not have anything on the stack when doing rt_sigreturn */
+ 	stub_syscall0(__NR_rt_sigreturn);
+ }
++
++#ifdef CONFIG_UML_ARM64
++/* The first code of a new lane: from here on it is like the first one */
++void __section(".__syscall_stub")
++stub_lane_start(void)
++{
++	struct stub_data *d = get_stub_data();
++	struct {
++		void *ss_sp;
++		int ss_flags;
++		size_t ss_size;
++	} stack;
++	unsigned long long mask;
++
++	stack.ss_sp = d;
++	stack.ss_flags = 0;
++	stack.ss_size = STUB_DATA_SIZE;
++	mask = 0;
++	stub_syscall2(__NR_sigaltstack, (unsigned long)&stack, 0);
++	/* The other lane's socket, and the memory */
++	stub_syscall1(__NR_close, 0);
++	stub_syscall1(__NR_close, d->close_fd);
++	/* It was made in a signal handler, with all signals blocked */
++	stub_syscall4(__NR_rt_sigprocmask, 2 /* SIG_SETMASK */, (unsigned long)&mask, 0, sizeof(mask));
++	for (;;)
++		trap_myself();	/* to stub_signal_interrupt() */
++}
++#endif
+--- a/arch/um/kernel/skas/stub_exe.c
++++ b/arch/um/kernel/skas/stub_exe.c
+@@ -10,6 +10,13 @@
+ 
+ void _start(void);
+ 
++/* Permitted calls beyond the one of the other architectures */
++#ifdef __aarch64__
++#define LANE_CALLS 2
++#else
++#define LANE_CALLS 0
++#endif
++
+ noinline static void real_init(void)
+ {
+ 	struct stub_init_data init_data;
+@@ -179,21 +186,29 @@
+ 
+ 			/* [10-16] Check against permitted syscalls */
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_futex,
+-				 7, 0),
++				 7 + LANE_CALLS, 0),
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,__NR_recvmsg,
+-				 6, 0),
++				 6 + LANE_CALLS, 0),
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,__NR_close,
+-				 5, 0),
++				 5 + LANE_CALLS, 0),
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, STUB_MMAP_NR,
+-				 4, 0),
++				 4 + LANE_CALLS, 0),
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_munmap,
+-				 3, 0),
++				 3 + LANE_CALLS, 0),
+ #ifdef __i386__
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_set_thread_area,
+ 				 2, 0),
+ #elif defined(__x86_64__)
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_arch_prctl,
+ 				 2, 0),
++#elif defined(__aarch64__)
++			/* To make another lane */
++			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone,
++				 4, 0),
++			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sigaltstack,
++				 3, 0),
++			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigprocmask,
++				 2, 0),
+ #else
+ 			/* no arch-specific stub syscall; keep the jump layout */
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigreturn,
+--- a/arch/um/kernel/smp.c
++++ b/arch/um/kernel/smp.c
+@@ -78,8 +78,8 @@
+ 	irq_enter();
+ 
+ 	/* irq_work comes from this CPU itself: no userspace to interrupt */
+-	if (current->mm && vector != UML_IPI_IRQ_WORK)
+-		os_alarm_process(current->mm->context.id.pid);
++	if (current->thread.lane && vector != UML_IPI_IRQ_WORK)
++		os_alarm_lane(current->mm->context.lane[0].pid, current->thread.lane->pid);
+ 
+ 	switch (vector) {
+ 	case UML_IPI_RES:
+--- a/arch/um/kernel/time.c
++++ b/arch/um/kernel/time.c
+@@ -872,8 +872,9 @@
+ 	 */
+ 	if (time_travel_mode != TT_MODE_INFCPU &&
+ 	    time_travel_mode != TT_MODE_EXTERNAL &&
+-	    get_current()->mm)
+-		os_alarm_process(get_current()->mm->context.id.pid);
++	    get_current()->thread.lane)
++		os_alarm_lane(get_current()->mm->context.lane[0].pid,
++			      get_current()->thread.lane->pid);
+ 
+ 	evt->event_handler(evt);
+ 
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -176,19 +176,18 @@
+ 	return ret;
+ }
+ 
+-int um_tlb_sync(struct mm_struct *mm)
++/* With sync_tlb_lock held; for a program, the stub of lane does it */
++int um_tlb_sync_lane(struct mm_struct *mm, struct mm_id *lane)
+ {
+ 	pgd_t *pgd;
+ 	struct vm_ops ops;
+ 	unsigned long addr, next;
+ 	int ret = 0;
+ 
+-	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
+-
+ 	if (mm->context.sync_tlb_range_to == 0)
+ 		return 0;
+ 
+-	ops.mm_idp = &mm->context.id;
++	ops.mm_idp = lane;
+ 	if (mm == &init_mm) {
+ 		ops.mmap = kern_map;
+ 		ops.unmap = kern_unmap;
+@@ -218,11 +217,19 @@
+ 		report_enomem();
+ 
+ 	mm->context.sync_tlb_range_from = 0;
+-	mm->context.sync_tlb_range_to = 0;
++	smp_wmb();	/* pairs with mm_user_enter(): mapping, then nothing to do */
++	WRITE_ONCE(mm->context.sync_tlb_range_to, 0);
+ 
+ 	return ret;
+ }
+ 
++int um_tlb_sync(struct mm_struct *mm)
++{
++	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
++
++	return um_tlb_sync_lane(mm, NULL);
++}
++
+ void flush_tlb_all(void)
+ {
+ 	/*
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -332,7 +332,7 @@
+ 
+ 	host_task_size = get_top_address(envp);
+ 	/* reserve a few pages for the stubs */
+-	stub_start = host_task_size - STUB_SIZE;
++	stub_start = (host_task_size & ~(STUB_DATA_SIZE - 1)) - STUB_SIZE;
+ 	host_task_size = stub_start;
+ 
+ 	/* Limit TASK_SIZE to what is addressable by the page table */
+--- a/arch/um/os-Linux/internal.h
++++ b/arch/um/os-Linux/internal.h
+@@ -27,6 +27,7 @@
+  * skas/process.c
+  */
+ void wait_stub_done(int pid);
++int stub_fd(struct mm_id *mm_idp, int fd);
+ void wait_stub_done_seccomp(struct mm_id *mm_idp, int running, int wait_sigsys);
+ 
+ /*
+--- a/arch/um/os-Linux/process.c
++++ b/arch/um/os-Linux/process.c
+@@ -31,6 +31,15 @@
+ 	kill(pid, SIGALRM);
+ }
+ 
++/* One thread of a process */
++void os_alarm_lane(int tgid, int tid)
++{
++	if (tgid <= 0 || tid <= 0)
++		return;
++
++	syscall(__NR_tgkill, tgid, tid, SIGALRM);
++}
++
+ void os_kill_process(int pid, int reap_child)
+ {
+ 	if (pid <= 0)
+--- a/arch/um/os-Linux/skas/mem.c
++++ b/arch/um/os-Linux/skas/mem.c
+@@ -192,7 +192,7 @@
+ 	return NULL;
+ }
+ 
+-static int get_stub_fd(struct mm_id *mm_idp, int fd)
++int stub_fd(struct mm_id *mm_idp, int fd)
+ {
+ 	int i;
+ 
+@@ -250,7 +250,7 @@
+ 		}
+ 	}
+ 
+-	phys_fd = get_stub_fd(mm_idp, phys_fd);
++	phys_fd = stub_fd(mm_idp, phys_fd);
+ 
+ 	sc = syscall_stub_alloc(mm_idp);
+ 	sc->syscall = STUB_SYSCALL_MMAP;
+--- a/arch/um/os-Linux/skas/process.c
++++ b/arch/um/os-Linux/skas/process.c
+@@ -596,6 +596,59 @@
+ 	return err;
+ }
+ 
++/**
++ * start_lane() - another thread for the process of an address space
++ * @by: a lane that is held and idle, whose thread makes the new one
++ * @lane: the new one; its stack is set and zeroed
++ * @index: its number
++ *
++ * Return: 0 or a negative error number, with nothing left behind.
++ */
++int start_lane(struct mm_id *by, struct mm_id *lane, int index)
++{
++	struct stub_data *data = (void *)lane->stack;
++	struct stub_syscall *sc;
++	unsigned long long offset;
++	int fds[2], fd, sock, err;
++
++	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds))
++		return -errno;
++	fcntl(fds[0], F_SETFL, O_NONBLOCK);
++
++	data->futex = FUTEX_IN_CHILD;
++	data->spin_ticks = uml_spin_ticks;
++
++	/* Whatever waits, so that both descriptors go along with the call */
++	err = syscall_stub_flush(by);
++	if (err)
++		goto out;
++	fd = stub_fd(by, phys_mapping(uml_to_phys(data), &offset));
++	sock = stub_fd(by, fds[0]);
++	sc = syscall_stub_alloc(by);
++	sc->syscall = STUB_SYSCALL_LANE;
++	sc->mem.addr = STUB_DATA + index * STUB_DATA_SIZE;
++	sc->mem.length = STUB_DATA_SIZE;
++	sc->mem.offset = MMAP_OFFSET(offset);
++	sc->mem.fd = fd;
++	sc->mem.prot = sock;
++	err = syscall_stub_flush(by);
++	if (err)
++		goto out;
++
++	lane->pid = data->tid;
++	lane->sock = fds[1];
++	wait_stub_done_seccomp(lane, 1, 0);
++	close(fds[0]);
++	if (lane->pid < 0 || data->signal != SIGTRAP)
++		return -ESRCH;	/* the whole process died */
++	return 0;
++
++out:
++	close(fds[0]);
++	close(fds[1]);
++	return err;
++}
++
+ static int unscheduled_userspace_iterations;
+ extern unsigned long tt_extra_sched_jiffies;
+ 
+@@ -610,14 +663,14 @@
+ 	interrupt_end();
+ 
+ 	while (1) {
+-		struct mm_id *mm_id = current_mm_id();
++		struct mm_id *mm_id;
+ 
+ 		/*
+-		 * At any given time, only one CPU thread can enter the
+-		 * turnstile to operate on the same stub process, including
+-		 * executing stub system calls (mmap and munmap).
++		 * A host thread of the stub process that is ours until
++		 * exit_lane(), including for stub system calls (mmap and
++		 * munmap).
+ 		 */
+-		enter_turnstile(mm_id);
++		mm_id = enter_lane();
+ 
+ 		/*
+ 		 * When we are in time-travel mode, userspace can theoretically
+@@ -660,6 +713,12 @@
+ 			if (proc_data->restart_wait != 0)
+ 				panic("Programming error: Flag to only run syscalls in child was not cleared!");
+ 
++			if (mm_id->syscall_data_len < 0) {
++				printk(UM_KERN_ERR "%s - failed to queue stub syscalls: %d",
++				       __func__, mm_id->syscall_data_len);
++				fatal_sigsegv();
++			}
++
+ 			/* Mark pending syscalls for flushing */
+ 			proc_data->syscall_data_len = mm_id->syscall_data_len;
+ 
+@@ -667,7 +726,7 @@
+ 
+ 			sig = proc_data->signal;
+ 
+-			if (sig == SIGTRAP && proc_data->err != 0) {
++			if (mm_id->syscall_data_len && proc_data->err != 0) {
+ 				printk(UM_KERN_ERR "%s - Error flushing stub syscalls",
+ 				       __func__);
+ 				syscall_stub_dump_error(mm_id);
+@@ -798,7 +857,7 @@
+ 		}
+ 
+ 		mm_user_exit(mm_id);
+-		exit_turnstile(mm_id);
++		exit_lane(mm_id);
+ 
+ 		UPT_SYSCALL_NR(regs) = -1; /* Assume: It's not a syscall */
+ 
+--- a/kernel/sched/membarrier.c
++++ b/kernel/sched/membarrier.c
+@@ -6,6 +6,9 @@
+  */
+ #include <uapi/linux/membarrier.h>
+ #include "sched.h"
++#ifdef CONFIG_UML
++#include <asm/tlbflush.h>
++#endif
+ 
+ /*
+  * For documentation purposes, here are some membarrier ordering
+@@ -639,6 +642,16 @@
+ 	if (!(flags & MEMBARRIER_CMD_FLAG_CPU))
+ 		cpu_id = -1;
+ 
++#ifdef CONFIG_UML
++	/*
++	 * An IPI reaches our threads, not the host threads that run the
++	 * program: those pass a barrier when they are called back.
++	 */
++	if (cmd & (MEMBARRIER_CMD_GLOBAL | MEMBARRIER_CMD_GLOBAL_EXPEDITED |
++		   MEMBARRIER_CMD_PRIVATE_EXPEDITED | MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ))
++		mm_shootdown(current->mm);
++#endif
++
+ 	switch (cmd) {
+ 	case MEMBARRIER_CMD_QUERY:
+ 	{
