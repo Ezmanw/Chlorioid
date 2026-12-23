@@ -1,0 +1,204 @@
+um: watch for the other side a moment before sleeping
+
+Every system call and page fault of a guest program is a hand-over to a kernel
+thread and back. Both sides slept at once, so each cost two wake-ups of the host's
+scheduler. Now each watches the futex for uml_spin_us (20) first, less while that
+does not pay, and is woken only if it sleeps. uml_spin_us=0 is the old way.
+
+--- a/arch/arm64/um/shared/sysdep/stub.h
++++ b/arch/arm64/um/shared/sysdep/stub.h
+@@ -101,6 +101,37 @@
+ 	return x0;
+ }
+ 
++static __always_inline unsigned long stub_ticks(void)
++{
++	unsigned long t;
++
++	__asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r" (t));
++	return t;
++}
++
++/* Watch *futex until it is no longer val; false: it still was after ticks. */
++static __always_inline int stub_spin(unsigned int *futex, unsigned int val,
++				     unsigned int ticks, unsigned char *shorter)
++{
++	unsigned long start;
++
++	if (__atomic_load_n(futex, __ATOMIC_ACQUIRE) != val)
++		return 1;
++	ticks >>= *shorter;
++	if (!ticks)
++		return 0;
++	start = stub_ticks();
++	do {
++		if (__atomic_load_n(futex, __ATOMIC_ACQUIRE) != val) {
++			*shorter = 0;
++			return 1;
++		}
++	} while (stub_ticks() - start < ticks);
++	if (*shorter < 3)
++		++*shorter;
++	return 0;
++}
++
+ static __always_inline void trap_myself(void)
+ {
+ 	__asm__ volatile ("brk #0");
+--- a/arch/um/include/shared/skas/stub-data.h
++++ b/arch/um/include/shared/skas/stub-data.h
+@@ -71,6 +71,15 @@
+ 	/* data shared with signal handler (only used in seccomp mode) */
+ 	short restart_wait;
+ 	unsigned int futex;
++	/*
++	 * Waking a sleeper costs far more than most system calls take. So each
++	 * side watches the futex for spin_ticks before it sleeps, says so when
++	 * it does, and is only woken then. *_short halves the watching while it
++	 * does not pay.
++	 */
++	unsigned int spin_ticks;
++	unsigned int kern_sleeps, child_sleeps;
++	unsigned char kern_short, child_short;
+ 	int signal;
+ 	unsigned short si_offset;
+ 	unsigned short mctx_offset;
+--- a/arch/um/kernel/skas/mmu.c
++++ b/arch/um/kernel/skas/mmu.c
+@@ -8,6 +8,7 @@
+ #include <linux/sched/signal.h>
+ #include <linux/slab.h>
+ #include <linux/percpu.h>
++#include <linux/moduleparam.h>
+ #include <linux/cpumask.h>
+ #include <asm/tlbflush.h>
+ #include <smp.h>
+@@ -24,6 +25,37 @@
+ /* Ensure the stub_data struct covers the allocated area */
+ static_assert(sizeof(struct stub_data) == STUB_DATA_PAGES * UM_KERN_PAGE_SIZE);
+ 
++/* uml_spin_us=, also /sys/module/kernel/parameters/uml_spin_us */
++extern unsigned int uml_spin_ticks;
++static unsigned int uml_spin_us = 20;
++
++static void spin_us_apply(void)
++{
++	unsigned long hz;
++
++	asm volatile("mrs %0, cntfrq_el0" : "=r" (hz));
++	WRITE_ONCE(uml_spin_ticks, uml_ncpus > 1 ? hz / 1000 * uml_spin_us / 1000 : 0);
++}
++
++static int spin_us_set(const char *val, const struct kernel_param *kp)
++{
++	int r = param_set_uint_minmax(val, kp, 0, 1000);
++
++	if (!r)
++		spin_us_apply();
++	return r;
++}
++
++static const struct kernel_param_ops spin_us_ops = { .set = spin_us_set, .get = param_get_uint };
++__core_param_cb(uml_spin_us, &spin_us_ops, &uml_spin_us, 0644);
++
++static int __init spin_us_init(void)
++{
++	spin_us_apply();
++	return 0;
++}
++early_initcall(spin_us_init);
++
+ static spinlock_t mm_list_lock;
+ static struct list_head mm_list;
+ 
+--- a/arch/um/kernel/skas/stub.c
++++ b/arch/um/kernel/skas/stub.c
+@@ -131,18 +131,30 @@
+ 	msghdr.msg_flags = 0;
+ 
+ restart_wait:
+-	d->futex = FUTEX_IN_KERN;
+-	do {
+-		res = stub_syscall3(__NR_futex, (unsigned long)&d->futex,
+-				    FUTEX_WAKE, 1);
+-	} while (res == -EINTR);
++	__atomic_store_n(&d->futex, FUTEX_IN_KERN, __ATOMIC_RELEASE);
++	__atomic_thread_fence(__ATOMIC_SEQ_CST); /* the other side: sleeps, then looks */
++	if (__atomic_load_n(&d->kern_sleeps, __ATOMIC_RELAXED)) {
++		do {
++			res = stub_syscall3(__NR_futex, (unsigned long)&d->futex,
++					    FUTEX_WAKE, 1);
++		} while (res == -EINTR);
++	}
+ 
+-	do {
+-		res = stub_syscall4(__NR_futex, (unsigned long)&d->futex,
+-				    FUTEX_WAIT, FUTEX_IN_KERN, 0);
+-	} while (res == -EINTR || d->futex == FUTEX_IN_KERN);
++	res = 0;
++	if (!stub_spin(&d->futex, FUTEX_IN_KERN, d->spin_ticks, &d->child_short)) {
++		__atomic_store_n(&d->child_sleeps, 1, __ATOMIC_RELAXED);
++		__atomic_thread_fence(__ATOMIC_SEQ_CST);
++		while (__atomic_load_n(&d->futex, __ATOMIC_ACQUIRE) == FUTEX_IN_KERN) {
++			res = stub_syscall4(__NR_futex, (unsigned long)&d->futex,
++					    FUTEX_WAIT, FUTEX_IN_KERN, 0);
++			if (res < 0 && res != -EINTR && res != -EAGAIN)
++				break;
++			res = 0;
++		}
++		__atomic_store_n(&d->child_sleeps, 0, __ATOMIC_RELAXED);
++	}
+ 
+-	if (res < 0 && res != -EAGAIN)
++	if (res < 0)
+ 		stub_syscall1(__NR_exit_group, 1);
+ 
+ 	if (d->syscall_data_len) {
+--- a/arch/um/os-Linux/skas/process.c
++++ b/arch/um/os-Linux/skas/process.c
+@@ -147,6 +147,9 @@
+ 	fatal_sigsegv();
+ }
+ 
++/* How long each side watches for the other before it sleeps, see stub_data */
++unsigned int uml_spin_ticks;
++
+ void wait_stub_done_seccomp(struct mm_id *mm_idp, int running, int wait_sigsys)
+ {
+ 	struct stub_data *data = (void *)mm_idp->stack;
+@@ -187,11 +190,20 @@
+ 			}
+ 
+ 			data->signal = 0;
+-			data->futex = FUTEX_IN_CHILD;
+-			CATCH_EINTR(syscall(__NR_futex, &data->futex,
+-					    FUTEX_WAKE, 1, NULL, NULL, 0));
++			data->spin_ticks = uml_spin_ticks;
++			__atomic_store_n(&data->futex, FUTEX_IN_CHILD, __ATOMIC_RELEASE);
++			__atomic_thread_fence(__ATOMIC_SEQ_CST);
++			if (__atomic_load_n(&data->child_sleeps, __ATOMIC_RELAXED))
++				CATCH_EINTR(syscall(__NR_futex, &data->futex,
++						    FUTEX_WAKE, 1, NULL, NULL, 0));
+ 		}
+ 
++		if (stub_spin(&data->futex, FUTEX_IN_CHILD, uml_spin_ticks,
++			      &data->kern_short))
++			goto back;
++
++		__atomic_store_n(&data->kern_sleeps, 1, __ATOMIC_RELAXED);
++		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+ 		do {
+ 			/*
+ 			 * We need to check whether the child is still alive
+@@ -215,8 +227,9 @@
+ 				       __func__, errno);
+ 				goto out_kill;
+ 			}
+-		} while (data->futex == FUTEX_IN_CHILD);
+-
++		} while (__atomic_load_n(&data->futex, __ATOMIC_ACQUIRE) == FUTEX_IN_CHILD);
++		__atomic_store_n(&data->kern_sleeps, 0, __ATOMIC_RELAXED);
++back:
+ 		if (__READ_ONCE(mm_idp->pid) < 0)
+ 			goto out_kill;
+ 
