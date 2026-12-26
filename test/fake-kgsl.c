@@ -149,6 +149,10 @@ static int command(struct kgsl_gpu_command *c)
 
 			if (!p)
 				return -EINVAL;
+			if ((p[0] >> 28) == 4) {	/* registers: there are none */
+				a += 4 + (p[0] & 0x7f) * 4;
+				continue;
+			}
 			if ((p[0] >> 28) != 7)
 				return -EPROTO;
 			if (((p[0] >> 16) & 0x7f) == 0x3d && j->n < 16) {
@@ -216,11 +220,22 @@ static long fk_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	switch (cmd) {
 	case IOCTL_KGSL_DEVICE_GETPROPERTY: {
 		struct kgsl_device_getproperty *g = (void *)b;
-		struct kgsl_devinfo i = { .chip_id = 0x44050001 };
+		struct kgsl_devinfo i = { .chip_id = 0x44050001, .gmem_sizebytes = 12 << 20 };
+		u64 v;
 
-		if (g->type != KGSL_PROP_DEVICE_INFO || g->sizebytes != sizeof(i))
+		if (g->type == KGSL_PROP_DEVICE_INFO && g->sizebytes == sizeof(i))
+			return copy_to_user(g->value, &i, sizeof(i)) ? -EFAULT : 0;
+		switch (g->type) {
+		case KGSL_PROP_UCHE_GMEM_VADDR: v = 0; break;
+		case KGSL_PROP_GPU_RESET_STAT: v = KGSL_CTX_STAT_NO_ERROR; break;
+		case KGSL_PROP_HIGHEST_BANK_BIT: v = 16; break;
+		case KGSL_PROP_UBWC_MODE: v = KGSL_UBWC_5_0; break;
+		case KGSL_PROP_GPU_VA64_SIZE: v = 1ull << 40; break;
+		default: return -EINVAL;
+		}
+		if (g->sizebytes > sizeof(v))
 			return -EINVAL;
-		return copy_to_user(g->value, &i, sizeof(i)) ? -EFAULT : 0;
+		return copy_to_user(g->value, &v, g->sizebytes) ? -EFAULT : 0;
 	}
 	case IOCTL_KGSL_DRAWCTXT_CREATE: {
 		struct ctx *x = kzalloc(sizeof(*x), GFP_KERNEL);
