@@ -27,6 +27,9 @@ if [ -f "configs/$PRODUCT.config" ]; then
 else
 	$K arm64_${PRODUCT:+${PRODUCT}_}defconfig
 fi
+# The program that writes this file includes it, by way of asm/mmu.h (0008-um-lanes.patch)
+mkdir -p "$B/include/generated"
+[ -e "$B/include/generated/asm-offsets.h" ] || touch "$B/include/generated/asm-offsets.h"
 $K -j"$(nproc)" linux
 cp "$B/linux" $out
 stub=out/stub_exe; [ "$PRODUCT" != android ] || stub=$stub-android
